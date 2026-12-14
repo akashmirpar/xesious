@@ -1430,6 +1430,32 @@ describe('markdownToHtml — per-block direction', () => {
   })
 })
 
+describe('markdownToHtml — nested lists (G, 2026-12-12: sub-items came out as points of their own)', () => {
+  const plain = (md: string) => markdownToHtml(md).replace(/ dir="auto"/g, '')
+  test('a sub-item goes inside its parent item, for 2 or 4 spaces or a tab', () => {
+    for (const ind of ['  ', '    ', '\t'])
+      expect(plain(`- top\n${ind}- child\n- next`)).toBe('<ul><li>top<ul><li>child</li></ul></li><li>next</li></ul>')
+  })
+  test('bullets under a numbered item stay in it, and the numbering carries on', () => {
+    expect(plain('1. top\n   - child\n2. next')).toBe('<ol><li>top<ul><li>child</li></ul></li><li>next</li></ol>')
+  })
+  test('three levels deep, then back to the top', () => {
+    expect(plain('- a\n  - b\n    - c\n- d')).toBe('<ul><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ul>')
+  })
+  test('each item keeps its own source line, so the read-along times it alone', () => {
+    expect(markdownToHtml('- a\n  - b\n- c', { lines: true }).replace(/ dir="auto"/g, ''))
+      .toBe('<ul><li data-l="0" data-le="1">a<ul><li data-l="1" data-le="2">b</li></ul></li><li data-l="2" data-le="3">c</li></ul>')
+  })
+  test('the read-along: a sub-item is timed on its own, and a click on it seeks it, not its parent', () => {
+    const md = '- **BNP:** most deposits come from abroad:\n  - Belgium is the biggest.\n  - Companies hold almost half.\n- Another bank.'
+    const un = speechUnits(md)
+    const ti = un.map((_, i) => ({ start: i * 10, end: i * 10 + 9 }))
+    const page = readAlongHtml('x', un, ti, 'data:,', md)
+    expect(page).toMatch(/<li dir="auto" data-start="0\.00" data-end="9\.00"><strong>BNP:<\/strong> most deposits come from abroad:<ul><li dir="auto" data-start="10\.00"/)
+    expect(page).toContain('e.stopPropagation()')
+  })
+})
+
 describe('markdownToHtml — the constructs an answer actually uses', () => {
   test('headings', () => {
     // each with an id, for the table of contents

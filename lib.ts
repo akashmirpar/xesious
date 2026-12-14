@@ -917,6 +917,8 @@ export function readAlongHtml(title: string, units: SpeechUnit[], timings: UnitT
     '[data-start].on { background: rgba(255,214,0,.28); box-shadow: inset 3px 0 0 rgba(255,193,7,.9); }',
     '@media (prefers-color-scheme: dark) { [data-start].on { background: rgba(255,214,0,.16); } }',
     'li[data-start], p[data-start], blockquote[data-start] { padding: .1em .35em; margin-inline: -.35em; }',
+    // An item being read lights up alone, not the sub-items inside it.
+    '[data-start].on > ul, [data-start].on > ol { background: Canvas; }',
     // Wide: the sections stand beside the text (out of the bar), and the chip is not needed.
     ...(side ? [`@media (min-width: ${TOC_WIDE}) {`,
       '  #sheet, #sheet[hidden] { display: block; position: fixed; top: 2rem; inset-inline-start: calc(50% - 23rem - 17rem);',
@@ -938,7 +940,8 @@ export function readAlongHtml(title: string, units: SpeechUnit[], timings: UnitT
     'var a=document.getElementById("a");',
     'var bar=document.querySelector("header");',
     'var us=[].slice.call(document.querySelectorAll("[data-start]"));',
-    'us.forEach(function(u){u.addEventListener("click",function(){a.currentTime=parseFloat(u.dataset.start)||0;a.play();});});',
+    // stopPropagation: a sub-item sits inside its parent's <li>, which seeks too.
+    'us.forEach(function(u){u.addEventListener("click",function(e){e.stopPropagation();a.currentTime=parseFloat(u.dataset.start)||0;a.play();});});',
     // A TOC row is a second control pointing at a block that already seeks: set the
     // time, bring the heading into view, and the existing highlight follows the
     // playhead on its own. Seeking AND scrolling is two lines, not a feature.
@@ -1566,6 +1569,8 @@ function inlineMd(raw: string): string {
   return t.replace(/\x00(\d+)\x00/g, (_m, i) => spans[Number(i)])
 }
 
+const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
+const indentWidth = (ws: string) => ws.replace(/\t/g, '    ').length
 const isTableDelim = (l: string) => l.includes('|') && /^[ \t:|-]*-[ \t:|-]*$/.test(l)
 const rowCells = (l: string) => l.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map(c => c.trim())
 
@@ -1579,6 +1584,35 @@ export function markdownToHtml(md: string, opts: { lines?: boolean } = {}): stri
   // the source lines of the block now being read, as attributes
   let at = 0
   const L = (to = i) => opts.lines ? ` data-l="${at}" data-le="${to}"` : ''
+  // A list, nested by indent (G, 2026-12-12: sub-items came out as points of their own):
+  // an item indented deeper than the one before goes in that item's <li>, as a list of
+  // its own kind. Each <li> keeps its own line only, so the read-along times it alone.
+  const readList = (): string => {
+    const first = lines[i].match(LIST_ITEM)!
+    const base = indentWidth(first[1]), ordered = /\d/.test(first[2])
+    const items: string[] = []
+    while (i < lines.length) {
+      const m = lines[i].match(LIST_ITEM)
+      if (!m || indentWidth(m[1]) !== base || /\d/.test(m[2]) !== ordered) break
+      at = i
+      const attrs = L(i + 1)
+      i++
+      const t = ordered ? null : m[3].match(/^\[([ xX])\]\s*(.*)$/)
+      // A task list keeps its checkbox, as a real disabled input.
+      let li = '<li dir="auto"' + attrs + '>' + (t
+        ? '<input type="checkbox" disabled' + (t[1].trim() ? ' checked' : '') + '> ' + inlineMd(t[2])
+        : inlineMd(m[3]))
+      while (i < lines.length) {
+        const c = lines[i].match(LIST_ITEM)
+        if (!c || indentWidth(c[1]) <= base) break
+        li += readList()
+      }
+      items.push(li + '</li>')
+    }
+    // the list's own numbers, so a list split by a paragraph (1. … text … 2.) keeps them
+    const n = ordered ? Number(first[2].match(/\d+/)![0]) : 1
+    return ordered ? '<ol' + (n !== 1 ? ` start="${n}"` : '') + '>' + items.join('') + '</ol>' : '<ul>' + items.join('') + '</ul>'
+  }
   while (i < lines.length) {
     const line = lines[i]
     at = i
@@ -1615,31 +1649,7 @@ export function markdownToHtml(md: string, opts: { lines?: boolean } = {}): stri
       out.push('<blockquote dir="auto"' + L() + '>' + inlineMd(body.join(' ')) + '</blockquote>')
       continue
     }
-    if (/^\s*[-*+]\s+/.test(line)) {
-      const items: string[] = []
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        at = i
-        const raw = lines[i++].replace(/^\s*[-*+]\s+/, '')
-        const t = raw.match(/^\[([ xX])\]\s*(.*)$/)
-        // A task list keeps its checkbox, as a real disabled input.
-        items.push('<li dir="auto"' + L() + '>' + (t
-          ? '<input type="checkbox" disabled' + (t[1].trim() ? ' checked' : '') + '> ' + inlineMd(t[2])
-          : inlineMd(raw)) + '</li>')
-      }
-      out.push('<ul>' + items.join('') + '</ul>')
-      continue
-    }
-    if (/^\s*\d+[.)]\s+/.test(line)) {
-      const items: string[] = []
-      // the list's own numbers, so a list split by a paragraph (1. … text … 2.) keeps them
-      const first = Number(line.match(/^\s*(\d+)/)![1])
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-        at = i
-        items.push('<li dir="auto"' + L(i + 1) + '>' + inlineMd(lines[i++].replace(/^\s*\d+[.)]\s+/, '')) + '</li>')
-      }
-      out.push('<ol' + (first !== 1 ? ` start="${first}"` : '') + '>' + items.join('') + '</ol>')
-      continue
-    }
+    if (LIST_ITEM.test(line)) { out.push(readList()); continue }
     if (!line.trim()) { i++; continue }
     const para: string[] = []
     while (i < lines.length && lines[i].trim() &&
@@ -1666,6 +1676,7 @@ const ANSWER_CSS = [
   'hr { border: 0; border-top: 1px solid rgba(127,127,127,.35); margin: 2em 0; }',
   'img { max-width: 100%; }',
   'li { margin: .2em 0; }',
+  'li > ul, li > ol { margin: .15em 0; padding-inline-start: 1.4em; }',
 ]
 
 // ---- a table of contents beside a long answer (G, 2026-11-24) ----
