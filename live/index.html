@@ -290,6 +290,12 @@
 'use strict'
 const $=s=>document.querySelector(s), log=$('#log'), dot=$('#dot'), interim=$('#interim'), mic=$('#mic')
 const uuid = location.pathname.replace(/^\/+/,'').split('/')[0]
+// Inside the Android app (android/): the app owns the mic, the wake word and the other
+// apps' music; this page keeps the call. `XesiousNative` is put here by the app, for
+// this server's address only; in a browser it isn't there and nothing below changes.
+const NATIVE = window.XesiousNative || null
+let nativeAuto=false, nativeSaid=''
+function nativePost(m){ try{ NATIVE?.postMessage(JSON.stringify(m)) }catch{} }
 let ws, actx, stt='browser', mainSpeaker=null
 let micOn=false, talking=false            // mic on (hands-free) / talk held (button or Space)
 let micStream=null, micNode=null, micSrc=null, workletReady=false
@@ -362,10 +368,10 @@ function showStop(){ $('#stop').classList.toggle('show', running.size>0 || botSp
 // ---- connection ----
 // The connection comes back by itself: a phone switching networks, the screen going
 // off, or the server restarting all close it. Only a refused link stops it.
-let started=false, final=false, retry=0, retryTimer=null, everReady=false
+let started=false, final=false, retry=0, retryTimer=null, everReady=false, connectAt=0
 function connect(){
   if(!uuid){ sys('No session link. Get one with /live in your Telegram topic.'); setDot('err'); return }
-  clearTimeout(retryTimer)
+  clearTimeout(retryTimer); connectAt=Date.now()
   ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`); ws.binaryType='arraybuffer'
   setDot('busy'); if(!everReady) pendingSys('connecting…')
   ws.onopen = ()=> ws.send(JSON.stringify({type:'auth', uuid, device:deviceToken(), agent:navigator.userAgent, answers:answersMode, mode:callMode, net:netInfo()}))
@@ -395,11 +401,11 @@ function connect(){
         }
         else if(!everReady) sys(stt==='soniox' ? 'connected — Farsi and English; the first voice heard is you (tap any line to change)' : 'connected — browser speech recognition (English)')
         retry=0; everReady=true
-        if(!started) $('#start').style.display='flex'
+        if(!started){ if(NATIVE && nativeAuto) nativeStart(); else $('#start').style.display='flex' }
         break
-      case 'denied': clearPending(); final=true; setDot('err'); sys('link not recognized — get a fresh one with /live'); break
-      case 'expired': clearPending(); final=true; setDot('err'); sys('this link has expired — send /live for a new one'); break
-      case 'other_device': clearPending(); final=true; setDot('err'); sys('this link is already in use on another device — send /live for a new one'); break
+      case 'denied': clearPending(); final=true; setDot('err'); sys('link not recognized — get a fresh one with /live'); nativePost({type:'ended', why:'denied'}); break
+      case 'expired': clearPending(); final=true; setDot('err'); sys('this link has expired — send /live for a new one'); nativePost({type:'ended', why:'expired'}); break
+      case 'other_device': clearPending(); final=true; setDot('err'); sys('this link is already in use on another device — send /live for a new one'); nativePost({type:'ended', why:'other_device'}); break
       case 'status': sys(m.text); break
       case 'work': if(m.run && m.run.thread!=null) flashTopic(m.run.thread)
         if(m.runs){ for(const [id] of work) dropWork(id); for(const r of m.runs) workRow(r) } else workRow(m.run); break
@@ -416,9 +422,9 @@ function connect(){
       case 'answers': if(m.byVoice && ANSWERS[m.mode] && m.mode!==answersMode){ answersMode=m.mode; try{ localStorage.setItem(answersKey, m.mode) }catch{}; paintAnswers(); if(answersMode!=='voice') hush(); sys(ANSWERS[m.mode]+', switched by voice') } break
       case 'call_mode': if(m.byVoice && MODES[m.mode] && m.mode!==callMode){ callMode=m.mode; try{ localStorage.setItem(modeKey, m.mode) }catch{}; paintMode(); sys(MODES[m.mode].label+' mode, switched by voice') } break
       case 'others': othersOn=!!m.on; paintMode(); if(tipFor===$('#othersBtn')) showTip(tipFor); break
-      case 'called': listening(m.ms||8000); break
+      case 'called': listening(m.ms||8000); nativePost({type:'phase', name:'listening'}); break
       case 'wake': if('kws' in m){ kwsCfg=m.kws||null; paintWakeMic(); if(kwsModel) kwsRecognizer() } if(Array.isArray(m.words)) wake=m.words; paintMode(); if(m.error) sys('wake word not changed: '+m.error); break
-      case 'sent': endListening(); for(const id of m.ids) lineState(id, m.queued?'⏳ queued':'✓'); break
+      case 'sent': endListening(); nativePost({type:'phase', name:'thinking'}); for(const id of m.ids) lineState(id, m.queued?'⏳ queued':'✓'); break
       case 'working':
         // only one request runs at a time: anything still showing as running has ended
         for(const r of running) if(r!==m.req){ running.delete(r); answerDone(r) }
@@ -433,9 +439,11 @@ function connect(){
       case 'turn_end': running.delete(m.req)
         // 🔔: a sound when an answer is ready (a notice chimed when it came)
         if(answersMode==='sound' && !m.stopped && answers.get(m.req)?.bubble && !noticeReqs.has(m.req)) ding()
-        answerDone(m.req, m.stopped); showStop(); if(!running.size) setDot('on'); break
+        answerDone(m.req, m.stopped); showStop(); if(!running.size) setDot('on')
+        // an answer with no sound to wait for: the app lets the music play again
+        if(!botSpeaking && !running.size) nativePost({type:'phase', name:'done'}); break
       case 'dropped': for(const id of m.ids||[]) lineState(id,'✕'); break
-      case 'audio': audioRate=m.rate; break
+      case 'audio': audioRate=m.rate; if(answersMode==='voice') nativePost({type:'phase', name:'speaking'}); break
       case 'topics': paintTopics(m); break
       case 'show': openTopic(m.topic); break
       case 'play': playVoice(m.topic, m.id, m.text||''); break
@@ -473,11 +481,27 @@ const PHONE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || navigator
 async function getMic(ec){
   return navigator.mediaDevices.getUserMedia({audio:{echoCancellation:ec, noiseSuppression:true, autoGainControl:true, channelCount:1}})
 }
+// One 100 ms piece of mic audio (16 kHz, 16-bit; rms 0–1): from the browser's mic, or
+// inside the Android app from the app's.
+function micPiece(pcm, rms){
+  const live = micOn || talking
+  // a smoothed 0–1 level: quick to rise, slow to fall
+  const v=Math.min(1, Math.sqrt(rms)*2.2); level = v>level ? v : level*0.82+v*0.18
+  mic.style.setProperty('--lvl', level.toFixed(3))
+  mutedTalk(!live && level>0.35)
+  health.made++
+  if(live && ws?.readyState===1){ sendAudio(pcm); health.sent++ }
+  else if(wasLive) encFlush()
+  wasLive=live
+  if(!live){ if(!NATIVE) spot(pcm) } else wakeRing.length=0
+}
 // One opening at a time: everyone who asks while one is under way waits for it.
 let opening=null
 function startMic(){ return opening ||= openMic().finally(()=>{ opening=null }) }
 async function openMic(){
   if(micStream) return true
+  // In the app the mic is the app's: its pieces come over the bridge while the mic is on.
+  if(NATIVE){ micStream={native:true}; trace('mic started', {native:true}); nativeState(); return true }
   try{ micStream = await getMic(ECHO[echo].ec) }
   catch(e){
     if(e.name==='NotAllowedError'||e.name==='SecurityError'){ sys('microphone blocked — allow it in the browser and reload'); trace('mic refused: '+e.name); return false }
@@ -491,18 +515,7 @@ async function openMic(){
   try{ micSrc?.disconnect() }catch{}; try{ micNode?.disconnect() }catch{}
   const src=micSrc=actx.createMediaStreamSource(micStream); micNode=new AudioWorkletNode(actx,'pcm16k')
   const sink=actx.createGain(); sink.gain.value=0; src.connect(micNode); micNode.connect(sink); sink.connect(actx.destination)
-  micNode.port.onmessage=e=>{
-    const live = micOn || talking
-    // a smoothed 0–1 level: quick to rise, slow to fall
-    const v=Math.min(1, Math.sqrt(e.data.rms)*2.2); level = v>level ? v : level*0.82+v*0.18
-    mic.style.setProperty('--lvl', level.toFixed(3))
-    mutedTalk(!live && level>0.35)
-    health.made++
-    if(live && ws?.readyState===1){ sendAudio(e.data.pcm); health.sent++ }
-    else if(wasLive) encFlush()
-    wasLive=live
-    if(!live) spot(e.data.pcm); else wakeRing.length=0
-  }
+  micNode.port.onmessage=e=>micPiece(e.data.pcm, e.data.rms)
   const st=micStream.getAudioTracks()[0]?.getSettings?.()||{}
   const caps=micStream.getAudioTracks()[0]?.getCapabilities?.()||{}
   trace('mic started', {rate:actx.sampleRate, speaker:echo, echoCancellationAsked:String(ECHO[echo].ec), echoCancellationCaps:caps.echoCancellation, echoCancellation:st.echoCancellation, noiseSuppression:st.noiseSuppression, autoGainControl:st.autoGainControl})
@@ -549,7 +562,7 @@ function sendAudio(pcm){
 }
 function encode(pcm){
   try{
-    if(!enc){ enc=new AudioEncoder({output:c=>{ const b=new Uint8Array(c.byteLength); c.copyTo(b); encOut.push(b); if(!encTimer) encTimer=setTimeout(encSend, 100) }, error:opusFail}); enc.configure(opusCfg) }
+    if(!enc){ enc=new AudioEncoder({output:c=>{ const b=new Uint8Array(c.byteLength); c.copyTo(b); encOut.push(b); if(NATIVE && encOut.length>=5) encSend(); else if(!encTimer) encTimer=setTimeout(encSend, 100) }, error:opusFail}); enc.configure(opusCfg) }
     const n=pcm.byteLength/2, ad=new AudioData({format:'s16', sampleRate:16000, numberOfFrames:n, numberOfChannels:1, timestamp:encTs, data:pcm})
     encTs+=Math.round(n*1e6/16000); enc.encode(ad); ad.close(); return true
   }catch(e){ opusFail(e); return false }
@@ -673,7 +686,7 @@ function mutedTalk(loud){
   const h=$('#hint'); h.textContent = on ? mutedText() : hintNow(); h.classList.toggle('warn', on)
 }
 const mutedText=()=>'You are talking with the mic off — tap it'+(spotOn() && kwsModel ? ' or say “'+wakeSays()+'”' : '')+' to turn it on'+(kwsLoadMsg && kwsLoadShown() ? ' ('+kwsLoadMsg+')' : '')
-function paint(){ mic.classList.toggle('on', micOn && !talking); mic.classList.toggle('talking', talking); mic.classList.toggle('speaking', botSpeaking && !talking && micOn) }
+function paint(){ mic.classList.toggle('on', micOn && !talking); mic.classList.toggle('talking', talking); mic.classList.toggle('speaking', botSpeaking && !talking && micOn); nativeState() }
 
 // One button, like a video call: tap = mic on/off; hold = talking (what you say is
 // yours, pauses don't cut it, letting go sends it). Space does the same as holding.
@@ -731,15 +744,17 @@ addEventListener('keyup', e=>{ if(e.code!=='Space' || typing(e.target)) return; 
 addEventListener('blur', ()=>talk(false))
 $('#stop').onclick=()=>{ hush(); ws?.send(JSON.stringify({type:'interrupt'})) }
 
-setInterval(()=>{ if(ws?.readyState===1) ws.send(JSON.stringify({type:'ping'})) }, 20000)
+let pingAt=0
+function keepAlive(){ if(Date.now()-pingAt<15000) return; pingAt=Date.now(); if(ws?.readyState===1) ws.send(JSON.stringify({type:'ping'})) }
+setInterval(keepAlive, 20000)
 document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && ws?.readyState===3 && !final){ retry=0; connect() } })
 
 for(const g of document.querySelectorAll('#start .modes button')) g.onclick=()=>startCall(g.dataset.mode)
-async function startCall(m){
+async function startCall(m, micOnNow=true){
   $('#start').style.display='none'; started=true; setCallMode(m)
   actx = actx || new (window.AudioContext||window.webkitAudioContext)()
   if(actx.state==='suspended') await actx.resume()
-  if(stt==='soniox'){ if(await startMic()) setMic(true) } else { browserStt(); setMic(true) }
+  if(stt==='soniox'){ if(await startMic()){ if(micOnNow) setMic(true); else { nativeState(); startSpotting() } } } else { browserStt(); setMic(true) }
 }
 
 // ---- fallback: the browser's own speech recognition (no Soniox key on the server) ----
@@ -804,7 +819,7 @@ function listening(ms){
   clearTimeout(calledTimer); mic.classList.add('called'); vibrate(25)
   $('#hint').textContent='👂 Listening — say your request'
   if(answersMode!=='silent') listenTone()
-  calledTimer=setTimeout(endListening, ms+1500)
+  calledTimer=setTimeout(()=>{ endListening(); nativePost({type:'phase', name:'idle'}) }, ms+1500)
 }
 function endListening(){
   clearTimeout(calledTimer); calledTimer=null
@@ -854,8 +869,9 @@ const spotOn=()=>!!kwsCfg && wakeMicOn && !kwsFailed && stt==='soniox'
 function paintWakeMic(){
   $('#wakeMicRow').classList.toggle('show', !!kwsCfg && stt==='soniox')
   $('#wakeMic').checked=wakeMicOn; $('#wakeMicLabel').textContent='Mic on by voice: “'+wakeSays()+'”'
+  nativeWake()
 }
-$('#wakeMic').addEventListener('change', e=>{ wakeMicOn=e.target.checked; try{ localStorage.setItem(wakeMicKey, wakeMicOn?'on':'off') }catch{}; trace('wake by voice '+(wakeMicOn?'on':'off')); if(wakeMicOn && !micOn) startSpotting(); hintRefresh() })
+$('#wakeMic').addEventListener('change', e=>{ wakeMicOn=e.target.checked; try{ localStorage.setItem(wakeMicKey, wakeMicOn?'on':'off') }catch{}; trace('wake by voice '+(wakeMicOn?'on':'off')); nativeWake(); if(wakeMicOn && !micOn) startSpotting(); hintRefresh() })
 function kwsLoadShown(){ return started && !micOn && spotOn() }
 function kwsLoadSay(msg, pct=null){ kwsLoadMsg=msg; kwsLoadPct=pct; hintRefresh() }
 function kwsFail(what, err){
@@ -886,6 +902,7 @@ function kwsRecognizer(){
   kwsRec=r
 }
 function startSpotting(){
+  if(NATIVE){ nativeWake(); return }   // the app listens for it, not this page
   if(!started || !spotOn()) return
   if(kwsModel){ kwsRecognizer(); return }   // a fresh start: nothing heard before counts
   if(kwsLoading) return
@@ -921,11 +938,56 @@ function spot(pcm){
   try{ kwsRec.acceptWaveformFloat(f, 16000) }catch(err){ kwsFail('audio', err) }
 }
 function woke(phrase, conf){
-  if(micOn || talking || !spotOn() || ws?.readyState!==1) return
+  if(micOn || talking || !spotOn() || ws?.readyState!==1) return false
   wokeAt=Date.now()
   ws.send(JSON.stringify({type:'woke', keyword:String(phrase||''), conf}))
   for(const p of wakeRing.splice(0)) sendAudio(p)
   setMic(true); micBackTone(); vibrate([20,50,20]); sys('🎙 Heard “'+wakeSays()+'” — the mic is on')
+  return true
+}
+
+// ---- inside the Android app: what goes to the app, and what comes from it ----
+// To the app: whether the mic is on and an answer is playing (it sends mic audio only
+// while the mic is on, and pauses the other apps' music while an answer plays); which
+// wake phrases to listen for while the mic is off; `phase` when a request starts, when
+// it has gone (music paused, then playing again while Claude works) and when its answer
+// came with no sound.
+function nativeState(){
+  if(!NATIVE) return
+  const s=JSON.stringify({type:'state', started, mic:!!micStream && (micOn||talking), speaking:botSpeaking})
+  if(s!==nativeSaid){ nativeSaid=s; try{ NATIVE.postMessage(s) }catch{} }
+}
+function nativeWake(){
+  if(!NATIVE) return
+  nativePost({type:'wake', on:started && !!micStream && spotOn(), phrases:kwsCfg?.phrases||[], conf:kwsCfg?.conf||0.9, model:kwsCfg?.model||'', bytes:kwsCfg?.bytes||0})
+}
+// The app reloaded the page in the middle of a call (Android had ended it): the call
+// starts again without a tap, with the mic off, waiting for the wake word as before.
+function nativeStart(){ startCall(callMode, false) }
+const unb64=b=>Uint8Array.from(atob(b), c=>c.charCodeAt(0)).buffer
+function pcmRms(buf){ const a=new Int16Array(buf); let q=0; for(let i=0;i<a.length;i++){ const v=a[i]/32768; q+=v*v } return Math.sqrt(q/(a.length||1)) }
+function fromNative(m){
+  switch(m.type){
+    case 'hello': nativeAuto=!!m.autostart; if(nativeAuto && callReady && !started) nativeStart(); break
+    // mic audio, 100 ms a piece
+    case 'pcm': { const buf=unb64(m.b64); micPiece(buf, pcmRms(buf)); break }
+    // The app heard the wake phrase (and has paused the music): the mic comes on as when
+    // this page hears it, with the seconds the app kept from before it.
+    case 'woke': { wakeRing.length=0; for(const b of m.ring||[]) wakeRing.push(unb64(b))
+      const ok=woke(m.phrase, Number(m.conf)||0); if(!ok) wakeRing.length=0
+      nativePost({type:'woke_ack', ok}); break }
+    case 'wake_failed': kwsFail('app', m.error); nativeWake(); break
+    case 'log': trace('app: '+String(m.msg||'').slice(0,300)); break
+    // every 2 s: a hidden page's own timers are slowed, the app's aren't
+    case 'tick': keepAlive(); if(ws && ws.readyState===3 && !final && Date.now()-connectAt>5000){ retry=0; connect() } break
+    // the notification's buttons
+    case 'button': if(!started) break
+      if(m.name==='mic'){ wokeAt=0; setMic(!micOn) } else if(m.name==='stop'){ hush(); ws?.send(JSON.stringify({type:'interrupt'})) } break
+  }
+}
+if(NATIVE){
+  NATIVE.onmessage=e=>{ let m; try{ m=JSON.parse(e.data) }catch{ return } try{ fromNative(m) }catch(err){ trace('app message failed', {type:m?.type, error:String(err?.message||err).slice(0,200)}) } }
+  nativePost({type:'hello', v:1})
 }
 function ding(){
   try{
