@@ -97,6 +97,7 @@ class CallService : Service() {
     private var waitingAck = false
     private var loading = false
     private var loadPct = -1
+    private var olderPage = false              // the page took the mic itself: the server has the older page
     private var shown = ""
 
     override fun onCreate() {
@@ -200,6 +201,7 @@ class CallService : Service() {
         webView = null
         bridge.reset()
         resetPageState()
+        olderPage = false
 
         val w = WebView(wrapper)
         w.settings.javaScriptEnabled = true
@@ -236,8 +238,22 @@ class CallService : Service() {
             }
         }
         w.webChromeClient = object : WebChromeClient() {
-            // The mic is the app's; the page never asks for one inside the app.
-            override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+            // A page that knows the app never asks for the mic: the app's own goes to it.
+            // A page from before that (a server not yet updated) asks as in a browser, and
+            // gets it: the call then works as in a browser, only without the wake word on
+            // the phone and the music.
+            override fun onPermissionRequest(request: PermissionRequest) {
+                val o = request.origin
+                val own = "${o.scheme}://${o.authority}" == origin
+                if (own && PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources) {
+                    olderPage = true
+                    Log.i(TAG, "the page asks for the mic itself: an older page; giving it the mic")
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    refresh()
+                } else {
+                    request.deny()
+                }
+            }
         }
         if (!bridge.attach(w, origin)) {
             w.destroy()
@@ -524,6 +540,7 @@ class CallService : Service() {
     private fun statusText(): String {
         val say = (phrases.firstOrNull() ?: "hey lucy").split(" ").joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
         return when {
+            !bridge.connected && olderPage -> "In the call (the server's page is older: no wake word on the phone, no music control)"
             !bridge.connected -> "Connecting to the call…"
             loading -> if (loadPct >= 0) "Getting “$say” ready: $loadPct%" else "Getting “$say” ready…"
             !pageStarted -> "Open the app to start the call"

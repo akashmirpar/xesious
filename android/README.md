@@ -48,8 +48,10 @@ car or speaker). A TV or a separate speaker can't.
 
 ## Before the first build
 
-1. **The server** must have the branch's `live/index.html` deployed, and the wake-word
-   files set up (`live/kws-setup.sh`, already done on the current server).
+1. **The server** should have the branch's `live/index.html` deployed, and the wake-word
+   files set up (`live/kws-setup.sh`, already done on the current server). With an older
+   page the app still works, as a browser would: the page takes the mic itself, and there
+   is no wake word on the phone and no music control. The notification says so.
 2. **Optional: open `/live` links in the app when tapped.** Put the address your links
    use in `~/.gradle/gradle.properties` on the build machine (not in this repository,
    which is public):
