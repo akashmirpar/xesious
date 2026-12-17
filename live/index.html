@@ -977,10 +977,11 @@ function fromNative(m){
       trace('in the app', {mic: nativeMic ? 'app' : 'page'})
       if(nativeAuto && callReady && !started) nativeStart(); break
     // mic audio, 100 ms a piece
-    case 'pcm': { const buf=unb64(m.b64); micPiece(buf, pcmRms(buf)); break }
+    // (only when the app owns the mic: an app from before 0.2 sends it regardless)
+    case 'pcm': { if(!nativeMic) break; const buf=unb64(m.b64); micPiece(buf, pcmRms(buf)); break }
     // The app heard the wake phrase (and has paused the music): the mic comes on as when
     // this page hears it, with the seconds the app kept from before it.
-    case 'woke': { wakeRing.length=0; for(const b of m.ring||[]) wakeRing.push(unb64(b))
+    case 'woke': { if(!nativeMic){ nativePost({type:'woke_ack', ok:false}); break } wakeRing.length=0; for(const b of m.ring||[]) wakeRing.push(unb64(b))
       const ok=woke(m.phrase, Number(m.conf)||0); if(!ok) wakeRing.length=0
       nativePost({type:'woke_ack', ok}); break }
     case 'wake_failed': kwsFail('app', m.error); nativeWake(); break
