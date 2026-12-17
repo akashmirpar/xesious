@@ -99,6 +99,7 @@ class CallService : Service() {
     private var loadPct = -1
     private var olderPage = false              // the page took the mic itself: the server has the older page
     private var appMic = false                 // this page's mic and wake word are the app's (Prefs.appMic)
+    private var pageOwnsMic = true             // what the page said: it opened the mic itself
     private var shown = ""
 
     override fun onCreate() {
@@ -313,8 +314,11 @@ class CallService : Service() {
                 pageStarted = m.optBoolean("started")
                 if (pageStarted) startedOnce = true
                 pageMic = m.optBoolean("mic")
+                // The page may have opened its own mic before it heard which one to use: then
+                // the app's stays shut, or the phone would be recording twice.
+                pageOwnsMic = m.optString("owner", "page") != "app"
                 // While the page has not yet answered a wake, the audio after it keeps going.
-                if (!waitingAck) forward = appMic && pageMic
+                if (!waitingAck) forward = appMic && !pageOwnsMic && pageMic
                 if (wasMic && !pageMic && phase == Phase.LISTENING) {
                     // woken, and the mic went off again with nothing asked
                     music.release(true); phase = Phase.IDLE
@@ -326,7 +330,10 @@ class CallService : Service() {
                 }
                 listenIfWanted()
             }
-            "phase" -> when (m.optString("name")) {
+            "phase" -> {
+              val name = m.optString("name")
+              val before = phase
+              when (name) {
                 // called by name with the mic on: the request is coming
                 "listening" -> if (phase == Phase.IDLE) { music.hold(cleanStart = !speaking); phase = Phase.LISTENING }
                 // the request has gone; Claude works on it
@@ -344,6 +351,8 @@ class CallService : Service() {
                 "idle" -> if (phase == Phase.LISTENING) { music.release(true); phase = Phase.IDLE }
                 // the answer came with no sound
                 "done" -> if (phase != Phase.IDLE && !speaking) { music.release(true); phase = Phase.IDLE }
+              }
+              log("page: $name; music ${if (music.holding) "paused" else "free"} (${before.name.lowercase()} → ${phase.name.lowercase()})")
             }
             "wake" -> {
                 wakeWanted = m.optBoolean("on")
@@ -380,6 +389,7 @@ class CallService : Service() {
         if (phase != Phase.SPEAKING) {
             music.hold(cleanStart = false)
             phase = Phase.SPEAKING
+            log("answer playing: music paused")
         }
     }
 
@@ -393,6 +403,7 @@ class CallService : Service() {
         if (!speaking && phase == Phase.SPEAKING) {
             music.release(true)
             phase = Phase.IDLE
+            log("answer over: music may play again")
             refresh()
         }
     }

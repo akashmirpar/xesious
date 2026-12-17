@@ -360,6 +360,26 @@ test("Assistant mode: the caller's talk without its name is not sent; called by 
   await A.wait(m => m.type === 'call_mode' && m.mode === 'interactive')
 })
 
+test('Assistant mode: the name in the words still coming tells the page at once (the app pauses its music), once', async () => {
+  const traceNow = () => readFileSync(join(CALLS, readdirSync(CALLS)[0], 'trace.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  A.ws.send(JSON.stringify({ type: 'mode', mode: 'assistant' }))
+  await A.wait(m => m.type === 'call_mode' && m.mode === 'assistant')
+  // (the wake word is "Hanna" here: the test before set it, and the ones after expect it)
+  A.got.length = 0
+  partial('2', 'Hanna what')
+  expect(await A.wait(m => m.type === 'called')).toEqual({ type: 'called', ms: 8000, early: true })
+  // the same words again, and more of them: not told twice
+  partial('2', 'Hanna what is')
+  await Bun.sleep(300)
+  expect(A.got.filter(m => m.type === 'called').length).toBe(1)
+  expect(traceNow().some(t => t.stage === 'call' && /words still coming/.test(t.msg))).toBe(true)
+  pendingTokens = []   // superseded: Soniox never sends these words again
+  say('2', 'never mind.')
+  await A.wait(m => m.type === 'lines')
+  A.ws.send(JSON.stringify({ type: 'mode', mode: 'interactive' }))
+  await A.wait(m => m.type === 'call_mode' && m.mode === 'interactive')
+})
+
 test('Assistant mode, others allowed: another voice calling it by name is a request, labelled as theirs; the setting is kept', async () => {
   A.ws.send(JSON.stringify({ type: 'mode', mode: 'assistant' }))
   await A.wait(m => m.type === 'call_mode' && m.mode === 'assistant')

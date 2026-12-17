@@ -162,6 +162,9 @@ const PLAYING_WAIT_MS = 120_000
 // The longest the desk may turn the mic off for, to come back on by itself: longer, and
 // it may come on when the caller has forgotten it was off (the bot checks this too).
 const MIC_OFF_MAX_MS = 3 * 60_000
+// After the page was told of the name in the words still coming, not again for this long
+// (the same words arrive many times a second while they are still being said).
+const CALLED_LIVE_GAP_MS = 10_000
 const SONIOX_TTS_URL = process.env.LIVE_SONIOX_TTS_URL || 'https://tts-rt.soniox.com/tts'
 const FARSI_VOICE = process.env.LIVE_FARSI_VOICE || 'Layla'   // Soniox has no Persian voice; this Arabic one reads Farsi
 // English: Paradee, kept loaded on this machine (~0.1–0.4 s a sentence). Or kokoro (~6.5 s a sentence on this CPU), or the
@@ -354,7 +357,7 @@ type Conn = {
   // This page's key to the group's photos (in their URLs), and its message budget.
   photoKey?: string; budget?: { n: number; since: number }
   me?: number   // the link's owner: what waits on them is told to the call
-  got?: { bytes: number; wire: number; since: number }
+  got?: { bytes: number; wire: number; since: number; quiet?: number }
   // the mic as Opus (live/opus.ts), made on its first Opus message
   opus?: OpusIn
   // the Cloudflare site the page's connection came in through (cf-ray), e.g. FRA
@@ -375,6 +378,8 @@ type Conn = {
   queuedFor?: ReturnType<typeof setTimeout>
   // A wake heard on the phone, not yet confirmed by what Soniox heard.
   woke?: ReturnType<typeof setTimeout>
+  // when the page was last told of the name in the words still coming
+  calledLiveAt?: number
   // After a wake: the mic goes off again if nothing is asked (wokeIdle), counted from wokeAt.
   wokeIdle?: ReturnType<typeof setTimeout>; wokeAt?: number
   // when the caller last asked something (a request, or a page action done by the fast path)
@@ -919,6 +924,18 @@ function startHearing(ws: WS) {
       }
       // A wake on the phone, confirmed as the words come (a long sentence may not end in time).
       if (ws.data.woke && r.live.some(t => wakeIn(call, t.text, t.confidence))) wakeConfirmed(ws, 'in the words still coming')
+      // Assistant mode: the name in the words still coming. The page is told at once, as
+      // for a call by name, so the phone's app pauses its music: with music playing the
+      // audio is never quiet, so the sentence after the name could never end, and the
+      // pause used to wait for that sentence (2026-12-17: four calls, nothing answered).
+      if (call.mode === 'assistant' && Date.now() - (ws.data.calledLiveAt ?? 0) > CALLED_LIVE_GAP_MS) {
+        const t = r.live.find(x => wakeIn(call, x.text, x.confidence))
+        if (t) {
+          ws.data.calledLiveAt = Date.now()
+          rec.trace('call', 'the name in the words still coming: the page is told now', { text: t.text, speaker: t.speaker })
+          out(ws, { type: 'called', ms: ARMED_MS, early: true })
+        }
+      }
       if (r.done) { heard(ws, r.done, r.finalized); return }
       // In a busy room the audio is never quiet: end the piece when the caller has been quiet
       // END_SILENCE_MS while someone else keeps talking (their later words prove the
@@ -1104,7 +1121,7 @@ function audioIn(ws: WS, pcm: Uint8Array) {
   // How much audio arrives, every 10 s (beside the page's own count of what it sent).
   const h = ws.data.got ??= { bytes: 0, wire: 0, since: Date.now() }
   h.bytes += pcm.byteLength
-  if (Date.now() - h.since >= 10_000) { ws.data.rec?.trace('audio', `received ${(h.bytes / 32000).toFixed(1)} s of audio in ${((Date.now() - h.since) / 1000).toFixed(1)} s`, { kbit_s: Math.round(h.wire * 8 / (Date.now() - h.since)) }); ws.data.got = { bytes: 0, wire: 0, since: Date.now() } }
+  if (Date.now() - h.since >= 10_000) { ws.data.rec?.trace('audio', `received ${(h.bytes / 32000).toFixed(1)} s of audio in ${((Date.now() - h.since) / 1000).toFixed(1)} s`, { kbit_s: Math.round(h.wire * 8 / (Date.now() - h.since)), quiet_pct: h.bytes ? Math.round(100 * (h.quiet ?? 0) / h.bytes) : 0, noise_floor: Math.round(ws.data.vad?.noiseFloor ?? 0) }); ws.data.got = { bytes: 0, wire: 0, since: Date.now() } }
   if (!ws.data.stt) return
   ws.data.stt.send(pcm)
   // End the piece of speech after END_SILENCE_MS of quiet in the audio — once
@@ -1112,6 +1129,9 @@ function audioIn(ws: WS, pcm: Uint8Array) {
   const vad = ws.data.vad!
   const wasSpeaking = vad.speaking()
   vad.push(pcm)
+  // How much of the audio is quiet, for the line above: none at all means the end of a
+  // sentence can't be heard (music, a TV, a fan), and nothing is ever sent.
+  if (!vad.speaking() && ws.data.got) ws.data.got.quiet = (ws.data.got.quiet ?? 0) + pcm.byteLength
   if (!wasSpeaking && vad.speaking() && ws.data.hold.texts.length) scheduleFlush(ws)   // the caller started again
   const quiet = vad.quietMs()
   if (!ws.data.held && Number.isFinite(quiet) && quiet >= END_SILENCE_MS) {

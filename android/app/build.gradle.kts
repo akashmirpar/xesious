@@ -13,8 +13,8 @@ android {
         applicationId = "app.xesious.live"
         minSdk = 30
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
         // Phones of the last several years are all 64-bit ARM; the wake-word engine
         // (Vosk) brings ~9 MB per processor type, so the others are left out.
         ndk {

@@ -58,7 +58,7 @@ class MusicControl(
         if (!held) {
             val r = am.requestAudioFocus(request)
             held = r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            log(if (held) "music: asked to pause" else "music: Android refused the request ($r)")
+            log(if (held) "music: asked to pause (music playing: ${am.isMusicActive})" else "music: Android refused the request ($r)")
         }
         if (keysThisCycle && !keyPaused) {
             key(KeyEvent.KEYCODE_MEDIA_PAUSE); keyPaused = true

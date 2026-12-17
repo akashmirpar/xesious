@@ -390,7 +390,7 @@ function connect(){
     if(typeof ev.data!=='string') return playChunk(ev.data)
     const m=JSON.parse(ev.data)
     switch(m.type){
-      case 'ready': useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
+      case 'ready': if(NATIVE) trace('in the app', {mic: nativeMic ? 'app' : 'page'}); useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
         if(m.desk && viewing!==null) ws.send(JSON.stringify({type:'view', topic:viewing}))
         $('#sub').textContent=(m.model||'')+(m.where && !m.desk?'  ·  '+m.where:''); chip('#mode', m.mode); setDot('on')
         if(retry){
@@ -820,7 +820,7 @@ let calledTimer=null
 function listening(ms){
   clearTimeout(calledTimer); mic.classList.add('called'); vibrate(25)
   $('#hint').textContent='👂 Listening — say your request'
-  if(answersMode!=='silent') listenTone()
+  if(answersMode!=='silent' && !mic.classList.contains('called')) listenTone()
   calledTimer=setTimeout(()=>{ endListening(); nativePost({type:'phase', name:'idle'}) }, ms+1500)
 }
 function endListening(){
@@ -957,7 +957,7 @@ function woke(phrase, conf){
 // came with no sound.
 function nativeState(){
   if(!NATIVE) return
-  const s=JSON.stringify({type:'state', started, mic:!!micStream && (micOn||talking), speaking:botSpeaking})
+  const s=JSON.stringify({type:'state', started, mic:!!micStream && (micOn||talking), speaking:botSpeaking, owner:nativeMic ? 'app' : 'page'})
   if(s!==nativeSaid){ nativeSaid=s; try{ NATIVE.postMessage(s) }catch{} }
 }
 function nativeWake(){
