@@ -98,6 +98,7 @@ class CallService : Service() {
     private var loading = false
     private var loadPct = -1
     private var olderPage = false              // the page took the mic itself: the server has the older page
+    private var appMic = false                 // this page's mic and wake word are the app's (Prefs.appMic)
     private var shown = ""
 
     override fun onCreate() {
@@ -238,16 +239,15 @@ class CallService : Service() {
             }
         }
         w.webChromeClient = object : WebChromeClient() {
-            // A page that knows the app never asks for the mic: the app's own goes to it.
-            // A page from before that (a server not yet updated) asks as in a browser, and
-            // gets it: the call then works as in a browser, only without the wake word on
-            // the phone and the music.
+            // The page opens the mic itself unless the app took it (Prefs.appMic), and a page
+            // from before the app's changes always does: it gets it, for the call's own
+            // address only. With an older page there is no music control.
             override fun onPermissionRequest(request: PermissionRequest) {
                 val o = request.origin
                 val own = "${o.scheme}://${o.authority}" == origin
                 if (own && PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources) {
-                    olderPage = true
-                    Log.i(TAG, "the page asks for the mic itself: an older page; giving it the mic")
+                    olderPage = !bridge.connected
+                    Log.i(TAG, "the page asks for the mic itself: giving it the mic")
                     request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                     refresh()
                 } else {
@@ -304,7 +304,8 @@ class CallService : Service() {
             "hello" -> {
                 // a new page: what the old one said no longer holds
                 resetPageState()
-                bridge.send(JSONObject().put("type", "hello").put("autostart", startedOnce))
+                appMic = prefs.appMic
+                bridge.send(JSONObject().put("type", "hello").put("autostart", startedOnce).put("mic", if (appMic) "app" else "page"))
                 log("app ready (Android ${Build.VERSION.RELEASE}, ${Build.MODEL})")
             }
             "state" -> {
@@ -313,7 +314,7 @@ class CallService : Service() {
                 if (pageStarted) startedOnce = true
                 pageMic = m.optBoolean("mic")
                 // While the page has not yet answered a wake, the audio after it keeps going.
-                if (!waitingAck) forward = pageMic
+                if (!waitingAck) forward = appMic && pageMic
                 if (wasMic && !pageMic && phase == Phase.LISTENING) {
                     // woken, and the mic went off again with nothing asked
                     music.release(true); phase = Phase.IDLE
@@ -357,7 +358,7 @@ class CallService : Service() {
                 if (!m.optBoolean("ok")) {
                     log("the page did not take the wake (its mic was on already, or the call was not ready)")
                     if (phase == Phase.LISTENING) { music.release(true); phase = Phase.IDLE }
-                    forward = pageMic
+                    forward = appMic && pageMic
                 }
                 listenIfWanted()
             }
@@ -430,7 +431,7 @@ class CallService : Service() {
     }
 
     private fun listenIfWanted() {
-        val now = wakeWanted && wake.loaded && pageStarted && !pageMic && !waitingAck && lastEnd == null
+        val now = appMic && wakeWanted && wake.loaded && pageStarted && !pageMic && !waitingAck && lastEnd == null
         if (now && !listen) wake.fresh()
         listen = now
         updateMic()
@@ -465,7 +466,7 @@ class CallService : Service() {
 
     private fun woke(phrase: String, conf: Double, ringB64: JSONArray) {
         if (!bridge.connected || !pageStarted) {
-            forward = pageMic
+            forward = appMic && pageMic
             listenIfWanted()
             return
         }
@@ -549,6 +550,7 @@ class CallService : Service() {
             phase == Phase.LISTENING -> "Listening"
             pageMic -> "Mic on"
             listen -> "Waiting for “$say”"
+            !appMic -> "In the call"
             else -> "Mic off"
         }
     }

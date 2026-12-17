@@ -31,6 +31,15 @@ class Prefs(context: Context) {
         set(v) = p.edit().putString("micMode", v).apply()
 
     /**
+     * The app's own mic and wake word instead of the page's (the page's are what has
+     * been used and tested; this is the way to listen without the page's code running).
+     * Off: the page keeps them, and the app only does the music. Read when a page loads.
+     */
+    var appMic: Boolean
+        get() = p.getBoolean("appMic", false)
+        set(v) = p.edit().putBoolean("appMic", v).apply()
+
+    /**
      * For a music app that goes on playing when asked to make room: press its pause key
      * as well. Off unless needed, since a key reaches whichever player was used last.
      */

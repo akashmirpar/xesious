@@ -241,6 +241,7 @@ class MainActivity : Activity() {
             group.addView(r)
         }
         col.addView(group)
+        col.addView(checkbox("Use the app's own mic and wake word instead of the page's (experimental)", prefs.appMic) { prefs.appMic = it })
         col.addView(text("A change applies to the next call.", 13f, color = DIM))
 
         col.addView(text("Running in the background", 17f, bold = true), margins(top = 20))

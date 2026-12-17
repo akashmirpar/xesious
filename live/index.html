@@ -294,7 +294,9 @@ const uuid = location.pathname.replace(/^\/+/,'').split('/')[0]
 // apps' music; this page keeps the call. `XesiousNative` is put here by the app, for
 // this server's address only; in a browser it isn't there and nothing below changes.
 const NATIVE = window.XesiousNative || null
-let nativeAuto=false, nativeSaid=''
+// Inside the app, the page keeps its own mic and wake word unless the app says it takes
+// them (hello {mic:'app'}): then they come over the bridge. The music is the app's either way.
+let nativeAuto=false, nativeSaid='', nativeMic=false
 function nativePost(m){ try{ NATIVE?.postMessage(JSON.stringify(m)) }catch{} }
 let ws, actx, stt='browser', mainSpeaker=null
 let micOn=false, talking=false            // mic on (hands-free) / talk held (button or Space)
@@ -493,7 +495,7 @@ function micPiece(pcm, rms){
   if(live && ws?.readyState===1){ sendAudio(pcm); health.sent++ }
   else if(wasLive) encFlush()
   wasLive=live
-  if(!live){ if(!NATIVE) spot(pcm) } else wakeRing.length=0
+  if(!live){ if(!(NATIVE && nativeMic)) spot(pcm) } else wakeRing.length=0
 }
 // One opening at a time: everyone who asks while one is under way waits for it.
 let opening=null
@@ -501,7 +503,7 @@ function startMic(){ return opening ||= openMic().finally(()=>{ opening=null }) 
 async function openMic(){
   if(micStream) return true
   // In the app the mic is the app's: its pieces come over the bridge while the mic is on.
-  if(NATIVE){ micStream={native:true}; trace('mic started', {native:true}); nativeState(); return true }
+  if(NATIVE && nativeMic){ micStream={native:true}; trace('mic started', {native:true}); nativeState(); return true }
   try{ micStream = await getMic(ECHO[echo].ec) }
   catch(e){
     if(e.name==='NotAllowedError'||e.name==='SecurityError'){ sys('microphone blocked — allow it in the browser and reload'); trace('mic refused: '+e.name); return false }
@@ -902,7 +904,7 @@ function kwsRecognizer(){
   kwsRec=r
 }
 function startSpotting(){
-  if(NATIVE){ nativeWake(); return }   // the app listens for it, not this page
+  if(NATIVE && nativeMic){ nativeWake(); return }   // the app listens for it, not this page
   if(!started || !spotOn()) return
   if(kwsModel){ kwsRecognizer(); return }   // a fresh start: nothing heard before counts
   if(kwsLoading) return
@@ -943,6 +945,7 @@ function woke(phrase, conf){
   ws.send(JSON.stringify({type:'woke', keyword:String(phrase||''), conf}))
   for(const p of wakeRing.splice(0)) sendAudio(p)
   setMic(true); micBackTone(); vibrate([20,50,20]); sys('🎙 Heard “'+wakeSays()+'” — the mic is on')
+  if(NATIVE && !nativeMic) nativePost({type:'phase', name:'listening'})
   return true
 }
 
@@ -959,7 +962,7 @@ function nativeState(){
 }
 function nativeWake(){
   if(!NATIVE) return
-  nativePost({type:'wake', on:started && !!micStream && spotOn(), phrases:kwsCfg?.phrases||[], conf:kwsCfg?.conf||0.9, model:kwsCfg?.model||'', bytes:kwsCfg?.bytes||0})
+  nativePost({type:'wake', on:nativeMic && started && !!micStream && spotOn(), phrases:kwsCfg?.phrases||[], conf:kwsCfg?.conf||0.9, model:kwsCfg?.model||'', bytes:kwsCfg?.bytes||0})
 }
 // The app reloaded the page in the middle of a call (Android had ended it): the call
 // starts again without a tap, with the mic off, waiting for the wake word as before.
@@ -968,7 +971,11 @@ const unb64=b=>Uint8Array.from(atob(b), c=>c.charCodeAt(0)).buffer
 function pcmRms(buf){ const a=new Int16Array(buf); let q=0; for(let i=0;i<a.length;i++){ const v=a[i]/32768; q+=v*v } return Math.sqrt(q/(a.length||1)) }
 function fromNative(m){
   switch(m.type){
-    case 'hello': nativeAuto=!!m.autostart; if(nativeAuto && callReady && !started) nativeStart(); break
+    case 'hello': nativeAuto=!!m.autostart
+      // Only before the call starts: the mic it already opened stays.
+      if(!started) nativeMic=m.mic==='app'
+      trace('in the app', {mic: nativeMic ? 'app' : 'page'})
+      if(nativeAuto && callReady && !started) nativeStart(); break
     // mic audio, 100 ms a piece
     case 'pcm': { const buf=unb64(m.b64); micPiece(buf, pcmRms(buf)); break }
     // The app heard the wake phrase (and has paused the music): the mic comes on as when
