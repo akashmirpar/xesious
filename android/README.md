@@ -4,9 +4,9 @@ A small app that keeps a `/live` call going with the phone locked or another app
 front, listens for "Hey Lucy" on the phone itself, and pauses your music while you ask
 and while the answer plays.
 
-**Status: written, never built or run.** There is no Android SDK on the server it was
-written on, so expect a few compile fixes on the first build in Android Studio. The
-plan it follows is in the topic it came from (`xesious-android-plan.md`).
+**Status: builds (Gradle 8.9, no compile errors or warnings, lint clean of errors); not
+yet run on a phone.** The plan it follows is in the topic it came from
+(`xesious-android-plan.md`). Only the arm64 build of the wake-word engine is included.
 
 ## How it is put together
 
@@ -65,10 +65,20 @@ car or speaker). A TV or a separate speaker can't.
 
 ## Building
 
-1. Android Studio (Ladybug or newer), **File → Open** → this `android/` folder.
-2. If Studio asks for a Gradle wrapper, let it create one, or run
-   `gradle wrapper --gradle-version 8.9` here.
-3. Phone: Developer options on, USB debugging on, connect it, press **Run**.
+**Android Studio:** File → Open → this `android/` folder, connect the phone, press **Run**.
+
+**Without Android Studio**, on Linux with Podman (already on Fedora), from this folder:
+
+```
+podman run --rm -v "$PWD":/project:Z -w /project ghcr.io/cirruslabs/android-sdk:35 ./gradlew assembleDebug
+```
+
+or with an Android SDK and JDK 17 installed: `./gradlew assembleDebug`. The APK is
+`app/build/outputs/apk/debug/app-debug.apk`; copy it to the phone and open it.
+
+An update installs over an earlier version only if both were signed with the same key.
+A debug build is signed with the build machine's own debug key, so switching machines
+means uninstalling the app first.
 
 Versions: Android Gradle Plugin 8.7.3, Gradle 8.9, Kotlin 2.0.21, compile and target
 SDK 35, minimum Android 11. Libraries: `androidx.webkit`, `androidx.core`,
