@@ -81,6 +81,7 @@ import { LIMITS, sumUsage, type Handoff, type Task, type Run, type Wait } from '
 import type { RunUsage } from './lib'
 import { usageOf } from './lib'
 import { UsageLedger, monthLine, usageReport, type UsageEvent } from './usage'
+import { ClaudeLogin, LOGGED_OUT, looksLikeCode } from './login'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -116,6 +117,8 @@ function requireEnv(name: string): string {
 
 const TOKEN = requireEnv('TELEGRAM_BOT_TOKEN')
 const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude'
+// Signing the CLI in again from Telegram (/login): one sign-in at a time (login.ts).
+const claudeLogin = new ClaudeLogin(CLAUDE_BIN)
 const DEFAULT_WORKDIR = process.env.TG_WORKDIR || process.cwd()
 // Root under which each topic gets its own directory (named after the topic).
 const SESSIONS_BASE = process.env.TG_SESSIONS_BASE || join(homedir(), 'tg-topics')
@@ -1715,6 +1718,7 @@ async function runStreaming(ctx: Context, threadId: number | undefined, key: str
     })
     const finish = async (res: ClaudeResult) => {
       clearTimeout(timer); clearInterval(ticker); clearInterval(idleTimer)
+      if (res.isError && !job.outcome && LOGGED_OUT.test(`${res.text} ${err.slice(-2000)}`)) noteLoggedOut(ctx.chat!.id, threadId)
       jobs.delete(job.id)
       liveFeedEnd(job.id, !res.isError, !!job.outcome)
       try {
@@ -1862,6 +1866,85 @@ function destOpts(d: Dest): any {
     ...(d.threadId ? { message_thread_id: d.threadId } : {}),
     ...(d.replyTo ? { reply_parameters: { message_id: d.replyTo, allow_sending_without_reply: true } } : {}),
   }
+}
+
+// ---------------------------------------------------------------------------
+// Signing the server's Claude Code in again, without a terminal: /login (or the 🔑
+// button, or the Live app's button) sends the sign-in link; the code claude.ai shows
+// after the sign-in, sent back as it is, finishes it. Only the people on
+// TG_ALLOWED_USERS: it is the account every topic runs on.
+// ---------------------------------------------------------------------------
+const LOGIN_BUTTON = 'login:go'
+const loginKb = { inline_keyboard: [[{ text: '🔑 Sign in to Claude', callback_data: LOGIN_BUTTON }]] }
+const mayLogin = (userId: number | undefined): boolean => userId !== undefined && ALLOWED_USERS.has(String(userId))
+const dayOf = (iso: string) => new Date(iso).toUTCString().slice(5, 16)
+
+async function startLogin(user: number, chat: number, thread?: number): Promise<{ ok: boolean; error?: string }> {
+  const [now, r] = await Promise.all([claudeLogin.status(), claudeLogin.start({ user, chat, thread })])
+  if ('error' in r) {
+    console.log(`[login] no sign-in link: ${r.error}`)
+    await bot.api.sendMessage(chat, `❌ Couldn't start the sign-in: ${r.error}`, destOpts({ threadId: thread })).catch(() => {})
+    return { ok: false, error: r.error }
+  }
+  const was = now?.loggedIn
+    ? `Signed in now${now.email ? ` as ${now.email}` : ''}${now.expiresAt ? ` until ${dayOf(now.expiresAt)}` : ''}: that stays until the new sign-in is done.`
+    : 'Claude is signed out now.'
+  try {
+    await bot.api.sendMessage(chat,
+      `🔑 <b>Sign in to Claude</b> (the server's Claude Code)\n1. Open the sign-in page and sign in.\n2. It shows a code: copy it and send it here as it is (or as /login &lt;code&gt;).\n\n${escapeHtml(was)} The page works for 10 minutes.`,
+      { ...destOpts({ threadId: thread }), parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+        reply_markup: { inline_keyboard: [[{ text: 'Open the sign-in page', url: r.url }]] } })
+  } catch (e) {
+    claudeLogin.cancel()
+    return { ok: false, error: `Telegram refused it: ${e}` }
+  }
+  console.log(`[login] sign-in started for ${user} in ${chat}${thread !== undefined ? `/${thread}` : ''}`)
+  return { ok: true }
+}
+
+async function finishLogin(chat: number, thread: number | undefined, code: string, codeMsg?: number): Promise<void> {
+  // It works once and only with this server's sign-in, but needn't stay in the chat.
+  if (codeMsg) await bot.api.deleteMessage(chat, codeMsg).catch(() => {})
+  const r = await claudeLogin.submit(code)
+  if (!r.ok) {
+    console.log(`[login] sign-in failed: ${r.error}`)
+    await bot.api.sendMessage(chat, `❌ Couldn't sign in: ${r.error}\nSend /login to try again.`, destOpts({ threadId: thread })).catch(() => {})
+    return
+  }
+  const s = await claudeLogin.status()
+  console.log(`[login] signed in${s?.email ? ` as ${s.email}` : ''}`)
+  loggedOutSaid.clear(); loginWarnedAt = 0
+  await bot.api.sendMessage(chat,
+    `✅ Claude is signed in${s?.email ? ` as ${s.email}` : ''}${s?.subscription ? ` (${s.subscription})` : ''}.${s?.expiresAt ? ` Until ${dayOf(s.expiresAt)}.` : ''}`,
+    destOpts({ threadId: thread })).catch(() => {})
+}
+
+// A run failed because the CLI is signed out: the button where it failed, at most every
+// 15 minutes in a chat.
+const loggedOutSaid = new Map<number, number>()
+function noteLoggedOut(chat: number, thread: number | undefined): void {
+  if (Date.now() - (loggedOutSaid.get(chat) ?? 0) < 15 * 60_000) return
+  loggedOutSaid.set(chat, Date.now())
+  console.log(`[login] a run in ${chat} failed: Claude is signed out`)
+  void bot.api.sendMessage(chat, `🔑 Claude is signed out on the server, so it can't answer. Tap to sign in again: the link comes here.`,
+    { ...destOpts({ threadId: thread }), reply_markup: loginKb }).catch(() => {})
+}
+
+// Ahead of time, every 6 hours: signed out, or the sign-in ending within 3 days, said to
+// the allowed people in their DM with the button, at most once a day.
+let loginWarnedAt = 0
+async function checkLogin(): Promise<void> {
+  const s = await claudeLogin.status()
+  if (!s || s.method === 'api_key' || s.method === 'apiKey') return
+  const left = s.expiresAt ? Date.parse(s.expiresAt) - Date.now() : Infinity
+  if (s.loggedIn && !(left < 3 * 86_400_000)) return
+  if (Date.now() - loginWarnedAt < 86_400_000) return
+  loginWarnedAt = Date.now()
+  const t = !s.loggedIn
+    ? `🔑 Claude is signed out on the server: no topic can answer until it signs in again.`
+    : `🔑 Claude's sign-in on the server ends ${dayOf(s.expiresAt!)}. Sign in again now, so nothing stops?`
+  console.log(`[login] told: ${t}`)
+  for (const u of ALLOWED_USERS) await bot.api.sendMessage(Number(u), t, { reply_markup: loginKb }).catch(() => {})
 }
 
 async function send(ctx: Context, threadId: number | undefined, text: string, quiet = false, replyTo?: number): Promise<void> {
@@ -7173,7 +7256,7 @@ bot.on('message', async ctx => {
       `Send any text to talk to Claude in this topic.\n\n` +
       `Send a file to drop it in this topic's ./${INBOX_DIR}/; ask Claude to put a file in ` +
       `./${OUTBOX_DIR}/ to have it sent back.\n\n` +
-      `/whoami — show ids (for the allowlist)\n/new (or /clear) — fresh session here (old one kept; /resume to undo)\n` +
+      `/whoami — show ids (for the allowlist)\n/login — sign Claude in again on the server: the link comes here, you send back the code\n/new (or /clear) — fresh session here (old one kept; /resume to undo)\n` +
       `/resume [id] — restore the previous session, or bind a past session id\n` +
       `/compact [focus] — summarize this topic's history to free up context\n` +
       `/stop — cancel this topic's running turn and discard its answer (/bg and task runs go on)\n` +
@@ -7206,6 +7289,17 @@ bot.on('message', async ctx => {
   }
 
   if (!isAllowed(ctx)) { if (cmd) await send(ctx, threadId, `Not authorized. Send /whoami to get the id to allowlist.`); return }
+
+  // Signing Claude in again: /login sends the link; the code comes back as it is
+  // (or as /login <code>), from the person who asked, in the chat the link went to.
+  if (!cmd && claudeLogin.waitingFor(ctx.from.id, chatId) && looksLikeCode(text)) { await finishLogin(chatId, threadId, text.trim(), msg.message_id); return }
+  if (cmd === '/login') {
+    if (!mayLogin(ctx.from.id)) { await send(ctx, threadId, 'Only the people on TG_ALLOWED_USERS can sign Claude in: it is the account every topic runs on.', true); return }
+    const code = typed.split(/\s+/)[1]
+    if (code) { await finishLogin(chatId, threadId, code, msg.message_id); return }
+    await startLogin(ctx.from.id, chatId, threadId)
+    return
+  }
 
   // A reply to one of Claude's questions in a turn answers it, from whoever may.
   const hostQ = msg.reply_to_message && text.trim() && !cmd ? hostQuestionByMessage(chatId, msg.reply_to_message.message_id) : undefined
@@ -8260,6 +8354,13 @@ bot.on('callback_query:data', async ctx => {
     return
   }
   if (data.startsWith('pva:')) { await continueAskInDm(ctx, data.slice(4)); return }
+  if (data === LOGIN_BUTTON) {
+    console.log(`[cb] ${data} chat=${ctx.chat?.id} from=${ctx.from?.id}`)
+    if (!mayLogin(ctx.from?.id)) { await ctx.answerCallbackQuery({ text: 'Only the people on TG_ALLOWED_USERS can sign Claude in.', show_alert: true }).catch(() => {}); return }
+    await ctx.answerCallbackQuery({ text: 'Starting the sign-in…' }).catch(() => {})
+    await startLogin(ctx.from.id, ctx.chat!.id, ctx.callbackQuery.message?.message_thread_id)
+    return
+  }
   if (data.startsWith('ap:')) {
     console.log(`[cb] ${data} chat=${ctx.chat?.id} from=${ctx.from?.id}`)
     await handleHostCallback(ctx, data)
@@ -8656,6 +8757,7 @@ const BOT_COMMANDS: { command: string; description: string; is_ephemeral?: boole
   { command: 'usage', description: 'Claude usage (free, no turn)', is_ephemeral: true },
   { command: 'stats', description: "This bot's Claude usage across all its topics", is_ephemeral: true },
   { command: 'live', description: 'A private link to a live voice call on this session', is_ephemeral: true },
+  { command: 'login', description: 'Sign Claude in again on the server, from here (no terminal)' },
   { command: 'whoami', description: 'Your user, chat and topic ids', is_ephemeral: true },
   { command: 'help', description: 'Everything the bot can do', is_ephemeral: true },
 ]
@@ -10799,6 +10901,22 @@ const taskBridge: BridgeHandlers = {
   },
   // Typed into a topic on the live page: shown in the topic as the person's (the bot
   // quoting them), and run there as their message, in the topic's own conversation.
+  // The Live app's "Sign in to Claude": the sign-in link goes to the call's person, in
+  // their DM with the bot if it can write there, else in the call's topic.
+  async liveLogin(_s, body) {
+    const link = liveLink(String(body?.link ?? ''))
+    if (!link) return fail(404, 'no such live link')
+    if (linkExpired(link)) return fail(410, 'this live link has expired')
+    const user = link.user?.id
+    if (!mayLogin(user)) return fail(403, 'only the people on TG_ALLOWED_USERS can sign Claude in')
+    const dm = await startLogin(user!, user!)
+    if (dm.ok) return reply(202, { message: 'The sign-in link is in your Telegram chat with the bot.', where: 'dm' })
+    if (!dm.error?.startsWith('Telegram refused')) return fail(502, dm.error ?? 'the sign-in did not start')
+    const chat = Number(chatOfKey(link.key)), thread = threadOfKey(link.key)
+    const there = await startLogin(user!, chat, thread)
+    if (!there.ok) return fail(502, there.error ?? 'the sign-in did not start')
+    return reply(202, { message: "The sign-in link is in the call's topic in Telegram.", where: 'topic' })
+  },
   async liveSay(_s, body) {
     const uuid = String(body?.link ?? '')
     const link = liveLink(uuid)
@@ -11612,6 +11730,8 @@ async function main() {
   setInterval(pruneConversations, 24 * 60 * 60 * 1000).unref?.()
   usageLedger()?.prune(USAGE_KEEP_DAYS)
   setInterval(() => usageLedger()?.prune(USAGE_KEEP_DAYS), 24 * 60 * 60 * 1000).unref?.()
+  setTimeout(() => void checkLogin(), 2 * 60_000).unref?.()
+  setInterval(() => void checkLogin(), 6 * 60 * 60 * 1000).unref?.()
   await contextStart()
   await ensureBotLogo(me.id)
   await ensureGroupLogos()

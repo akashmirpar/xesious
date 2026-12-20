@@ -29,6 +29,7 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 /**
  * The screen: the call's page while there is a call, otherwise the setup (the link,
@@ -257,6 +258,18 @@ class MainActivity : Activity() {
         col.addView(group)
         col.addView(checkbox("Use the app's own mic and wake word instead of the page's (experimental)", prefs.appMic) { prefs.appMic = it })
         col.addView(text("A change applies to the next call.", 13f, color = DIM))
+
+        col.addView(text("Claude", 17f, bold = true), margins(top = 20))
+        col.addView(text("If Claude is signed out on the server, it can't answer. Sign it in again from here: the sign-in link comes to you in Telegram, and you send back the code it shows.", 13f, color = DIM))
+        col.addView(button("Sign in to Claude again") {
+            val s = service
+            if (s != null && s.askLogin()) {
+                Toast.makeText(this, "Asking the bot for a sign-in link…", Toast.LENGTH_SHORT).show()
+            } else {
+                note = "Start the call first: the sign-in is asked for through it. Or send /login in Telegram."
+                show()
+            }
+        }, margins(top = 4))
 
         col.addView(text("Running in the background", 17f, bold = true), margins(top = 20))
         val pm = getSystemService(PowerManager::class.java)

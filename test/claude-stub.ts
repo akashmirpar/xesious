@@ -14,6 +14,7 @@
  *            notification starts) whose result is empty — the run answered, then
  *            ended in silence
  *   ERROR  → init + result with is_error:true            → bridge marks the turn failed
+ *   LOGGEDOUT → a failed result saying the CLI is signed out → the bridge offers /login
  *   HANG   → init, then sleep past the test's timeout     → exercises the watchdog path
  *   BGPROC → init + a REAL backgrounded child process, then sleeps → exercises whether
  *            interrupting a run stops the tree it built, or orphans it
@@ -49,6 +50,26 @@ const argv = process.argv.slice(2)
 const val = (flag: string): string | undefined => {
   const i = argv.indexOf(flag)
   return i >= 0 ? argv[i + 1] : undefined
+}
+
+// `claude auth status --json` and `claude auth login` (the sign-in from Telegram,
+// login.ts): the link printed as the real CLI prints it on a terminal, then the code
+// read back; stubgoodcode1234#state5678 is the one that works.
+if (argv[0] === 'auth' && argv[1] === 'status') {
+  console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'me@example.com', loginExpiresAt: '2027-01-16T07:56:14.194Z', subscriptionType: 'max' }))
+  process.exit(0)
+}
+if (argv[0] === 'auth' && argv[1] === 'login') {
+  const url = 'https://claude.ai/oauth/authorize?z-stubLinkAbc123'
+  process.stdout.write(`Opening browser to sign in…\r\nIf the browser didn't open, visit:\r\n\x1b]8;;${url}\x07${url}\x1b]8;;\x07\r\nPaste code here if prompted > `)
+  let got = ''
+  process.stdin.on('data', d => {
+    got += d
+    if (!/[\r\n]/.test(got)) return
+    if (got.trim() === 'stubgoodcode1234#state5678') { console.log('Login successful.'); process.exit(0) }
+    console.log("Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt."); process.exit(1)
+  })
+  await new Promise(() => {})
 }
 
 // Kept-process mode (`-p --input-format stream-json`, as the live call's front desk
@@ -278,6 +299,11 @@ async function main() {
   if (scenario === 'NORESP') { result({ result: 'No response requested.' }); return }
   if (scenario === 'ERROR') {
     emit({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: sessionId, result: 'boom' })
+    return
+  }
+  // The CLI signed out: what a run says then.
+  if (scenario === 'LOGGEDOUT') {
+    emit({ type: 'result', subtype: 'success', is_error: true, session_id: sessionId, result: 'Invalid API key · Please run /login' })
     return
   }
   if (scenario === 'MIDTEXT') {

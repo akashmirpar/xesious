@@ -405,6 +405,7 @@ function connect(){
         retry=0; everReady=true
         if(!started){ if(NATIVE && nativeAuto) nativeStart(); else $('#start').style.display='flex' }
         break
+      case 'login': { const t=m.ok ? (m.message||'The sign-in link is in Telegram.')+' Open it, sign in, and send the code back there.' : 'No sign-in link: '+(m.error||'the bot did not answer'); sys('🔑 '+t); nativePost({type:'login', ok:!!m.ok, text:t}); break }
       case 'denied': clearPending(); final=true; setDot('err'); sys('link not recognized — get a fresh one with /live'); nativePost({type:'ended', why:'denied'}); break
       case 'expired': clearPending(); final=true; setDot('err'); sys('this link has expired — send /live for a new one'); nativePost({type:'ended', why:'expired'}); break
       case 'other_device': clearPending(); final=true; setDot('err'); sys('this link is already in use on another device — send /live for a new one'); nativePost({type:'ended', why:'other_device'}); break
@@ -991,6 +992,10 @@ function nativeWake(){
 // The app starts the call without a tap: opened by the person (fresh), with the mic on,
 // in the mode used last; or the page loaded again in the middle of a call (Android had
 // ended it), with the mic off, waiting for the wake word as before.
+function askLogin(){
+  if(ws?.readyState===1){ ws.send(JSON.stringify({type:'login'})); sys('🔑 asking the bot for a sign-in link…') }
+  else { sys('🔑 not connected yet: try again in a moment'); nativePost({type:'login', ok:false, text:'Not connected yet: try again in a moment.'}) }
+}
 function nativeStart(){ const on=nativeFresh; nativeFresh=false; trace('started by the app', {mic_on:on, mode:callMode}); startCall(callMode, on) }
 const unb64=b=>Uint8Array.from(atob(b), c=>c.charCodeAt(0)).buffer
 function pcmRms(buf){ const a=new Int16Array(buf); let q=0; for(let i=0;i<a.length;i++){ const v=a[i]/32768; q+=v*v } return Math.sqrt(q/(a.length||1)) }
@@ -1014,7 +1019,9 @@ function fromNative(m){
     // every 2 s: a hidden page's own timers are slowed, the app's aren't
     case 'tick': keepAlive(); if(ws && ws.readyState===3 && !final && Date.now()-connectAt>5000){ retry=0; connect() } break
     // the notification's buttons
-    case 'button': if(!started) break
+    // the app's "Sign in to Claude": the bot sends the sign-in link to Telegram
+    case 'button': if(m.name==='login'){ askLogin(); break }
+      if(!started) break
       if(m.name==='mic'){ wokeAt=0; setMic(!micOn) } else if(m.name==='stop'){ hush(); ws?.send(JSON.stringify({type:'interrupt'})) } break
   }
 }

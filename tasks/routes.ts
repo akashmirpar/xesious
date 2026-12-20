@@ -22,6 +22,7 @@ export interface BridgeHandlers {
   liveTopics(scope: Scope, query: URLSearchParams): Promise<ApiReply> | ApiReply
   liveMessages(scope: Scope, query: URLSearchParams): Promise<ApiReply> | ApiReply
   liveSay(scope: Scope, body: any): Promise<ApiReply> | ApiReply
+  liveLogin(scope: Scope, body: any): Promise<ApiReply> | ApiReply
   livePhoto(scope: Scope, query: URLSearchParams): Promise<ApiReply> | ApiReply
   showTopic(scope: Scope, body: any): Promise<ApiReply> | ApiReply
   liveVoice(scope: Scope, query: URLSearchParams): Promise<ApiReply> | ApiReply
@@ -72,6 +73,8 @@ export function taskRoutes(svc: TaskService, bridge: BridgeHandlers): Route[] {
     // One topic's latest messages, and typing into it, from the page.
     { method: 'GET', path: '/v1/live/messages', operatorOnly: true, handler: (s, q) => bridge.liveMessages(s, q.query) },
     { method: 'POST', path: '/v1/live/say', operatorOnly: true, handler: (s, q) => bridge.liveSay(s, q.body) },
+    // The Live app's sign-in button: the link to sign Claude in again goes to Telegram.
+    { method: 'POST', path: '/v1/live/login', operatorOnly: true, handler: (s, q) => bridge.liveLogin(s, q.body) },
     { method: 'GET', path: '/v1/live/photo', operatorOnly: true, handler: (s, q) => bridge.livePhoto(s, q.query) },
     // The front desk opening a topic on the person's live page.
     { method: 'POST', path: '/v1/live/show', handler: (s, q) => bridge.showTopic(s, q.body) },

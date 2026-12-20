@@ -6423,6 +6423,23 @@ describe('tasks: cards, buttons, /tasks and topics (phase 1)', () => {
     expect((await api('GET', `/v1/live/messages?link=${uuid}&topic=General`)).status).toBe(200)
   }, 60000)
 
+  test("the Live app's sign-in button: the link to sign Claude in again goes to the person's DM", async () => {
+    const op = readFileSync(join(TMP, 'xesious.token'), 'utf8').trim()
+    const api = async (method: string, path: string, body?: unknown) => { const r = await fetch(`http://local${path}`, { unix: T().socket, method, headers: { authorization: `Bearer ${op}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) } as any); return { status: r.status, body: await r.json().catch(() => ({})) } }
+    const [uuid, link] = deskLink()!
+    const before = calls.length
+    const r = await api('POST', '/v1/live/login', { link: uuid })
+    expect(r.status).toBe(202)
+    expect(r.body.where).toBe('dm')
+    const m = calls.slice(before).find(c => c.method === 'sendMessage' && textOf(c).includes('Sign in to Claude'))!
+    expect(m.payload.chat_id).toBe(link.user.id)
+    expect(m.payload.reply_markup.inline_keyboard[0][0].url).toBe('https://claude.ai/oauth/authorize?z-stubLinkAbc123')
+    expect((await api('POST', '/v1/live/login', { link: 'no-such-link' })).status).toBe(404)
+    // A wrong code ends it.
+    const cs = await incoming(link.user.id, 'wrongcode1234#nope5678')
+    expect(sends(cs).map(textOf).join('\n')).toContain("Couldn't sign in")
+  }, 30000)
+
   test("the page's list leaves out topics deleted in Telegram, and carries each one's icon; so does topic_list", async () => {
     const { callApi } = await import('../tasks/api')
     const op = readFileSync(join(TMP, 'xesious.token'), 'utf8').trim()
@@ -7213,4 +7230,42 @@ describe('the usage ledger prices runs, not sessions', () => {
     expect(row.model).not.toBe('claude-stub')
     expect(row.cost).toBeCloseTo(0.0123, 6)
   })
+})
+
+describe('/login: signing Claude in again from Telegram, with no terminal', () => {
+  test('/login sends the sign-in link; the code sent back signs it in, and its message goes', async () => {
+    const cs = await incoming(1, '/login')
+    const m = sends(cs).find(c => textOf(c).includes('Sign in to Claude'))!
+    expect(m).toBeDefined()
+    expect(m.payload.reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Open the sign-in page', url: 'https://claude.ai/oauth/authorize?z-stubLinkAbc123' })
+    expect(textOf(m)).toContain('Signed in now as me@example.com until 16 Jan 2027')
+    const before = existsSync(LAST_PROMPT) ? readFileSync(LAST_PROMPT, 'utf8') : ''
+    const done = await incoming(1, 'stubgoodcode1234#state5678')
+    expect(done.some(c => c.method === 'deleteMessage')).toBe(true)
+    expect(sends(done).map(textOf)).toContain('✅ Claude is signed in as me@example.com (max). Until 16 Jan 2027.')
+    // The code is never a turn.
+    expect(existsSync(LAST_PROMPT) ? readFileSync(LAST_PROMPT, 'utf8') : '').toBe(before)
+  }, 30000)
+
+  test('a wrong code: what the CLI said; with nothing waiting, it says so', async () => {
+    await incoming(1, '/login')
+    const cs = await incoming(1, '/login wrongcode1234#nope5678')
+    expect(sends(cs).map(textOf).join('\n')).toContain("❌ Couldn't sign in: That code wasn't accepted.")
+    const again = await incoming(1, '/login wrongcode1234#nope5678')
+    expect(sends(again).map(textOf).join('\n')).toContain('no sign-in is waiting')
+  }, 30000)
+
+  test('a run that fails because Claude is signed out offers the button; the button sends the link', async () => {
+    const cs = await incoming(1, 'LOGGEDOUT please')
+    const offer = sends(cs).find(c => textOf(c).startsWith('🔑 Claude is signed out'))!
+    expect(offer).toBeDefined()
+    expect(offer.payload.reply_markup.inline_keyboard[0][0].callback_data).toBe('login:go')
+    // Not again for the next failure a moment later.
+    expect(sends(await incoming(1, 'LOGGEDOUT again')).some(c => textOf(c).startsWith('🔑 Claude is signed out'))).toBe(false)
+    const before = calls.length
+    await bridge.bot.handleUpdate({ update_id: updateId++, callback_query: { id: 'lg1', from: { id: 1, is_bot: false, first_name: 'T' }, chat_instance: 'x', data: 'login:go',
+      message: { message_id: 99501, date: 0, chat: { id: 1, type: 'private' } } } } as any)
+    expect(sends(calls.slice(before)).some(c => textOf(c).includes('Sign in to Claude'))).toBe(true)
+    await incoming(1, 'wrongcode1234#nope5678')   // ends it
+  }, 30000)
 })

@@ -1,6 +1,7 @@
 package app.xesious.live
 
 import android.annotation.SuppressLint
+import android.widget.Toast
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -385,6 +386,12 @@ class CallService : Service() {
                 }
                 listenIfWanted()
             }
+            // what the bot said to "Sign in to Claude"
+            "login" -> {
+                val t = m.optString("text").take(300)
+                log("sign-in: ${if (m.optBoolean("ok")) "link sent" else "no link"}")
+                if (t.isNotEmpty()) Toast.makeText(applicationContext, t, Toast.LENGTH_LONG).show()
+            }
             "ended" -> {
                 val why = when (m.optString("why")) {
                     "expired" -> "the link expired. Send /live in Telegram for a new one"
@@ -552,6 +559,16 @@ class CallService : Service() {
             if (wakeLock?.isHeld != true) wakeLock?.acquire(WAKE_LOCK_MS)
             main.postDelayed(this, 2000)
         }
+    }
+
+    /**
+     * "Sign in to Claude": the page asks the bot, which sends the sign-in link to
+     * Telegram. false: there is no page to ask (no call on).
+     */
+    fun askLogin(): Boolean {
+        if (webView == null || !bridge.connected) return false
+        bridge.send(JSONObject().put("type", "button").put("name", "login"))
+        return true
     }
 
     private fun refresh() {

@@ -380,6 +380,7 @@ type Conn = {
   woke?: ReturnType<typeof setTimeout>
   // when the page was last told of the name in the words still coming
   calledLiveAt?: number
+  loginAt?: number
   // After a wake: the mic goes off again if nothing is asked (wokeIdle), counted from wokeAt.
   wokeIdle?: ReturnType<typeof setTimeout>; wokeAt?: number
   // when the caller last asked something (a request, or a page action done by the fast path)
@@ -1334,6 +1335,25 @@ function onMessage(ws: WS, raw: string | Buffer) {
             if (error) { rec.trace('page', `not sent: ${error}`); error = error.slice(0, 160) }
             out(ws, { type: 'typed', topic, ok: !error, ...(error ? { error } : {}) })
             if (!error) { void sendMessages(ws); topicsSoon(ws) }
+          })()
+          return
+        }
+        // "Sign in to Claude" (the Live app's button): the bot sends the sign-in link to
+        // Telegram. At most every 20 s from one page.
+        case 'login': {
+          if (!inBot() || Date.now() - (ws.data.loginAt ?? 0) < 20_000) return
+          ws.data.loginAt = Date.now()
+          rec.trace('page', 'asked to sign Claude in again')
+          void (async () => {
+            let error: string | undefined, message = ''
+            try {
+              const res = await botApi('POST', '/v1/live/login', { link: ws.data.uuid })
+              const b: any = await res.json().catch(() => ({}))
+              if (res.ok) message = String(b.message ?? 'The sign-in link is in Telegram.')
+              else error = String(b.error ?? `the bot answered ${res.status}`)
+            } catch { error = 'the bot could not be reached' }
+            rec.trace('page', error ? `no sign-in link: ${error}` : 'sign-in link sent to Telegram')
+            out(ws, { type: 'login', ok: !error, ...(error ? { error: error.slice(0, 160) } : { message: message.slice(0, 160) }) })
           })()
           return
         }

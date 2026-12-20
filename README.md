@@ -85,6 +85,7 @@ In a group, the commands that only inform the person asking — `/status`, `/job
 | *(any text)* | Send a prompt to this topic's Claude session |
 | *(any file)* | Upload it into this topic's `inbox/` (a caption runs as a prompt) |
 | `/whoami` | Show your user/chat/topic ids (for the allowlist) — works for anyone |
+| `/login` | Sign the server's Claude Code in again, with no terminal: the bot sends the claude.ai sign-in link, you send back the code it shows (or `/login <code>`). Only people on `TG_ALLOWED_USERS`. A run that fails because Claude is signed out offers the same as a 🔑 button, the Live app has it in Settings, and the bot warns in your DM 3 days before the sign-in ends |
 | `/new [request]` (or `/clear`) | Start a fresh session in this topic. The old session id is **kept** (nothing deleted) — `/resume` to undo. Like Claude's own `/clear`, this resets context without deleting the session. With a request after it, the request is the fresh session's first message (`/new what should we ship next?`); a file captioned that way works the same. |
 | `/resume [id]` | Restore the previous session (undo `/new`), or bind this topic to a specific past session — the 8-character prefix `/sessions` prints is enough, and an ambiguous one is refused rather than guessed |
 | `/compact [focus]` | Summarize this topic's session history to free up context (memory kept) |
