@@ -71,12 +71,26 @@ class MainActivity : Activity() {
         }
         setContentView(root)
         handle(intent)
+        if (savedInstanceState == null) openCall(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handle(intent)
+        openCall(intent)
+    }
+
+    /**
+     * Opened from its icon: straight into the call, on the link it has (links don't
+     * expire), with no tap. Not when a call is on already, nor when the last one ended
+     * because its link no longer works: then the screen says why.
+     */
+    private fun openCall(i: Intent?) {
+        if (i?.action != Intent.ACTION_MAIN || CallService.live || pendingLink != null) return
+        if (CallService.lastEnd != null) return
+        val l = Prefs.linkIn(prefs.link) ?: return
+        begin(l)
     }
 
     override fun onStart() {

@@ -296,7 +296,7 @@ const uuid = location.pathname.replace(/^\/+/,'').split('/')[0]
 const NATIVE = window.XesiousNative || null
 // Inside the app, the page keeps its own mic and wake word unless the app says it takes
 // them (hello {mic:'app'}): then they come over the bridge. The music is the app's either way.
-let nativeAuto=false, nativeSaid='', nativeMic=false
+let nativeAuto=false, nativeSaid='', nativeMic=false, nativeFresh=false
 function nativePost(m){ try{ NATIVE?.postMessage(JSON.stringify(m)) }catch{} }
 let ws, actx, stt='browser', mainSpeaker=null
 let micOn=false, talking=false            // mic on (hands-free) / talk held (button or Space)
@@ -547,6 +547,30 @@ setInterval(()=>{
   upBytes=0
   health.made=0; health.sent=0; health.at=now; health.clock=actx?actx.currentTime:0
 }, 10000)
+// Android can pause the page's audio engine, and the mic with it: on 2026-12-20 two calls
+// in the app sent no audio at all, the engine "suspended" throughout. While the call has
+// the mic it is started again; still paused after 6 s, the mic is opened afresh on a new
+// engine. (In the app with the app's own mic, the page's engine carries no mic.)
+let actxPausedAt=0, actxFixing=false
+setInterval(async ()=>{
+  if(!started || !actx || !micStream || micStream.native || actx.state!=='suspended' || actxFixing){ if(actx?.state==='running') actxPausedAt=0; return }
+  const now=Date.now()
+  if(!actxPausedAt){ actxPausedAt=now; trace('audio engine paused: starting it again', {hidden:document.hidden}) }
+  try{ await actx.resume() }catch{}
+  if(actx.state==='running'){ trace('audio engine running again', {after_ms:Date.now()-actxPausedAt}); actxPausedAt=0; return }
+  if(now-actxPausedAt<6000) return
+  actxFixing=true
+  try{
+    trace('audio engine still paused after 6 s: the mic on a new engine')
+    hush(); const old=actx
+    actx=new (window.AudioContext||window.webkitAudioContext)(); workletReady=false
+    try{ await actx.resume() }catch{}
+    stopMic(); try{ old.close() }catch{}
+    await startMic()
+    trace('new audio engine', {state:actx.state})
+  }catch(e){ trace('new audio engine failed', {error:String(e?.message||e).slice(0,200)}) }
+  finally{ actxPausedAt=0; actxFixing=false }
+}, 2000)
 // The mic as Opus (~24 kbit/s instead of 256 of raw PCM), so a weak upload keeps up: the
 // browser's own encoder (WebCodecs), 20 ms frames sent every 100 ms as "OPS1" then
 // [2-byte length][frame]…, decoded by the server (live/opus.ts). Used when this browser
@@ -964,14 +988,15 @@ function nativeWake(){
   if(!NATIVE) return
   nativePost({type:'wake', on:nativeMic && started && !!micStream && spotOn(), phrases:kwsCfg?.phrases||[], conf:kwsCfg?.conf||0.9, model:kwsCfg?.model||'', bytes:kwsCfg?.bytes||0})
 }
-// The app reloaded the page in the middle of a call (Android had ended it): the call
-// starts again without a tap, with the mic off, waiting for the wake word as before.
-function nativeStart(){ startCall(callMode, false) }
+// The app starts the call without a tap: opened by the person (fresh), with the mic on,
+// in the mode used last; or the page loaded again in the middle of a call (Android had
+// ended it), with the mic off, waiting for the wake word as before.
+function nativeStart(){ const on=nativeFresh; nativeFresh=false; trace('started by the app', {mic_on:on, mode:callMode}); startCall(callMode, on) }
 const unb64=b=>Uint8Array.from(atob(b), c=>c.charCodeAt(0)).buffer
 function pcmRms(buf){ const a=new Int16Array(buf); let q=0; for(let i=0;i<a.length;i++){ const v=a[i]/32768; q+=v*v } return Math.sqrt(q/(a.length||1)) }
 function fromNative(m){
   switch(m.type){
-    case 'hello': nativeAuto=!!m.autostart
+    case 'hello': nativeAuto=!!m.autostart; nativeFresh=!!m.fresh
       // Only before the call starts: the mic it already opened stays.
       if(!started) nativeMic=m.mic==='app'
       trace('in the app', {mic: nativeMic ? 'app' : 'page'})

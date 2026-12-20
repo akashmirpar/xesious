@@ -88,6 +88,7 @@ class CallService : Service() {
     // What the page said (main thread).
     private var pageStarted = false
     private var startedOnce = false            // this link's call was started: a reload starts it again by itself
+    private var fresh = false                  // the person just started it: the page starts the call with the mic on
     private var pageMic = false
     private var speaking = false
     private var wakeWanted = false
@@ -133,6 +134,7 @@ class CallService : Service() {
     }
 
     override fun onDestroy() {
+        live = false
         main.removeCallbacksAndMessages(null)
         audio?.stop(); audio = null
         wake.close()
@@ -159,6 +161,7 @@ class CallService : Service() {
             return
         }
         lastEnd = null
+        live = true
         shown = ""
         getSystemService(NotificationManager::class.java).cancel(END_NOTE_ID)
         if (wakeLock == null) {
@@ -170,6 +173,9 @@ class CallService : Service() {
         if (newLink != link || webView == null) {
             if (newLink != link) startedOnce = false
             link = newLink
+            // started by the person (the icon, a shared link, Start): the page starts
+            // the call itself, with the mic on
+            fresh = true
             load()
         }
         main.removeCallbacks(tick)
@@ -180,6 +186,7 @@ class CallService : Service() {
     /** The End button, or the page saying its link no longer works ([why]). */
     private fun endWith(why: String?) {
         lastEnd = why
+        live = false
         main.removeCallbacks(tick)
         main.removeCallbacks(quietAfterAnswer)
         forward = false; listen = false
@@ -306,13 +313,20 @@ class CallService : Service() {
                 // a new page: what the old one said no longer holds
                 resetPageState()
                 appMic = prefs.appMic
-                bridge.send(JSONObject().put("type", "hello").put("autostart", startedOnce).put("mic", if (appMic) "app" else "page"))
+                // autostart: the page starts the call without its mode buttons; fresh: with
+                // the mic on (a page loaded again mid-call starts with it off, waiting for
+                // the wake word as before)
+                bridge.send(
+                    JSONObject().put("type", "hello")
+                        .put("autostart", startedOnce || fresh).put("fresh", fresh && !startedOnce)
+                        .put("mic", if (appMic) "app" else "page")
+                )
                 log("app ready (Android ${Build.VERSION.RELEASE}, ${Build.MODEL})")
             }
             "state" -> {
                 val wasMic = pageMic
                 pageStarted = m.optBoolean("started")
-                if (pageStarted) startedOnce = true
+                if (pageStarted) { startedOnce = true; fresh = false }
                 pageMic = m.optBoolean("mic")
                 // The page may have opened its own mic before it heard which one to use: then
                 // the app's stays shut, or the phone would be recording twice.
@@ -610,6 +624,9 @@ class CallService : Service() {
 
         /** Why the last call ended, for the screen; null after the End button. */
         @Volatile var lastEnd: String? = null
+
+        /** A call is on (started, not yet ended): opening the app goes to it, not to a new one. */
+        @Volatile var live = false
 
         private const val TAG = "xesious"
         private const val CHANNEL = "call"
