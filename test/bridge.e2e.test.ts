@@ -760,9 +760,9 @@ describe('the prompt reaches the CLI attributed (A6)', () => {
   })
   test('a passthrough tapped from a group menu reaches the CLI as the bare command', async () => {
     // Reported 2026-09-25: Telegram adds @<bot> to a command tapped from the menu in a
-    // group. `/usage@bot` is no CLI command, so it went to the model as an unframed
+    // group. `/cost@bot` is no CLI command, so it went to the model as an unframed
     // prompt, which the model refused as unverified.
-    for (const cmd of ['/usage', '/cost', '/context']) {
+    for (const cmd of ['/cost', '/context']) {
       await incoming(1082, `${cmd}@some_bot`)
       expect(readFileSync(LAST_PROMPT, 'utf8')).toBe(cmd)
     }
@@ -1936,6 +1936,31 @@ describe('a topic gets its own directory, whatever its name is written in', () =
 // ---------------------------------------------------------------------------
 describe('the passthrough reports refresh in place', () => {
   const kbOf = (c: any) => c.payload?.reply_markup?.inline_keyboard
+
+  test('/usage shows the session and weekly limits, which `-p "/usage"` leaves out', async () => {
+    const cs = await incoming(1305, '/usage@some_bot')
+    const t = textOf(sends(cs).find(c => kbOf(c))!)
+    expect(t).toMatch(/Session[\s\S]*14% used[\s\S]*Week[\s\S]*36% used/)
+    expect(t).toMatch(/Resets in (2h 0m|1h 59m)/)
+    // Run like the other one-shots: no tools, no session file.
+    const args: string[] = JSON.parse(readFileSync(LAST_ARGS, 'utf8'))
+    expect(args).toContain('--no-session-persistence')
+    expect(args[args.indexOf('--tools') + 1]).toBe('')
+  }, 15000)
+
+  test('when no limits come back, /usage says so and shows what the CLI printed', async () => {
+    process.env.XESIOUS_STUB_NO_LIMITS = '1'
+    try {
+      const cs = await incoming(1306, '/usage')
+      expect(textOf(sends(cs).find(c => kbOf(c))!)).toContain("didn't report your session and weekly limits")
+      expect(readFileSync(LAST_PROMPT, 'utf8')).toBe('/usage')
+    } finally { delete process.env.XESIOUS_STUB_NO_LIMITS }
+  }, 15000)
+
+  test('/cost is still the CLI\'s own report', async () => {
+    await incoming(1307, '/cost')
+    expect(readFileSync(LAST_PROMPT, 'utf8')).toBe('/cost')
+  }, 15000)
 
   test('the answer carries a Refresh button', async () => {
     const cs = await incoming(1301, '/usage')

@@ -2040,6 +2040,47 @@ export function usageOf(o: any): RunUsage | undefined {
   return Object.values(usage).some(v => v !== undefined) ? usage : undefined
 }
 
+// The plan's limits, which the API reports with every answer and the CLI passes on in
+// stream-json as a `rate_limit_event`: how much of each window is used, and when it
+// resets.
+export interface PlanLimit { window: string; used: number; resetsAt?: number }
+
+// The limits in a run's stream-json output, session first; empty when it carried none
+// (an API-key login has no plan, and so no windows).
+export function planLimitsOf(streamJson: string): PlanLimit[] {
+  let limits: PlanLimit[] = []
+  for (const line of streamJson.split('\n')) {
+    let o: any
+    try { o = JSON.parse(line) } catch { continue }
+    if (o?.type !== 'rate_limit_event') continue
+    const found = Object.entries<any>(o.rate_limit_info?.unifiedWindows ?? {})
+      .flatMap(([window, w]) => { const used = num(w?.utilization); return used === undefined ? [] : [{ window, used, resetsAt: num(w.resetsAt) }] })
+    if (found.length) limits = found
+  }
+  const known = Object.keys(WINDOW_NAMES)
+  const rank = (l: PlanLimit) => known.includes(l.window) ? known.indexOf(l.window) : known.length
+  return limits.sort((a, b) => rank(a) - rank(b))
+}
+
+// In the order they are shown.
+const WINDOW_NAMES: Record<string, string> = { five_hour: 'Session (5 hours)', seven_day: 'Week (all models)' }
+
+// The limits as /usage shows them. Times are UTC, with how long that is from now, so
+// they read right wherever the reader is.
+export function planLimitsText(limits: PlanLimit[], now = Date.now()): string {
+  return limits.map(l => {
+    const name = WINDOW_NAMES[l.window] ?? l.window.replace(/_/g, ' ')
+    const filled = Math.min(10, Math.max(0, Math.round(l.used * 10)))
+    const head = `**${name}**\n${'▰'.repeat(filled)}${'▱'.repeat(10 - filled)} ${Math.round(l.used * 100)}% used`
+    if (!l.resetsAt) return head
+    const at = new Date(l.resetsAt * 1000).toISOString()
+    const day = new Date(l.resetsAt * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })
+    const mins = Math.max(0, Math.round((l.resetsAt * 1000 - now) / 60_000))
+    const left = mins >= 1440 ? `${Math.floor(mins / 1440)}d ${Math.floor(mins % 1440 / 60)}h` : mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`
+    return `${head}\nResets in ${left} (${day}, ${at.slice(11, 16)} UTC)`
+  }).join('\n\n')
+}
+
 // "You've hit your session limit · resets 1:40am (UTC)" and its weekly kin.
 const LIMIT_TEXT = /^you'?ve hit your [a-z ]*limit\b/i
 

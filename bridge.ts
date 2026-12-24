@@ -78,8 +78,8 @@ import { runNode, recentFlows, flowLine, flowsHtml, type FlowSource } from './ta
 import { usageListHtml, kindIcon, type UsageLine } from './tasks/render'
 import { whenText, elapsedText, cardHtml, historyHtml, scheduleText, watchedText, taskListHtml, kindLabel, actionText, type TaskSection } from './tasks/render'
 import { LIMITS, sumUsage, type Handoff, type Task, type Run, type Wait } from './tasks/model'
-import type { RunUsage } from './lib'
-import { usageOf } from './lib'
+import type { PlanLimit, RunUsage } from './lib'
+import { planLimitsOf, planLimitsText, usageOf } from './lib'
 import { UsageLedger, monthLine, usageReport, type UsageEvent } from './usage'
 
 // ---------------------------------------------------------------------------
@@ -6236,7 +6236,7 @@ async function handlePrompt(ctx: Context, threadId: number | undefined, key: str
 
 // Built-in CLI slash commands that the client answers by itself: they report
 // (usage, cost, context) rather than prompt the model, so they cost nothing and
-// take no turn. Anything that actually drives the model (/doctor) or that the
+// take no turn (/usage aside: see runPassthrough). Anything that actually drives the model (/doctor) or that the
 // bridge already owns (/status, /new, …) is deliberately not here.
 const PASSTHROUGH = new Set(['/usage', '/cost', '/context'])
 
@@ -6269,7 +6269,43 @@ const refreshing = new Set<string>()
 // passthrough is not speech, and the model rightly refused it as unverified
 // (reported 2026-09-25).
 const passthroughCommand = (text: string) => text.trim().split(/\s+/)[0].toLowerCase().replace(/@\S+$/, '')
+
+// /usage is the exception. `claude -p "/usage"` contacts nobody, so with a long-lived
+// token (setup-token) it prints only its own zero costs, never the plan's limits
+// (seen 2026-12-22). They come with any answer, so /usage asks for the smallest one.
+// Without them, it says so above what the CLI printed.
 async function runPassthrough(ctx: Context, threadId: number | undefined, key: string, text: string): Promise<string> {
+  const limits = passthroughCommand(text) === '/usage' ? await askPlanLimits() : undefined
+  if (limits?.length) return planLimitsText(limits)
+  const out = await forwardPassthrough(ctx, threadId, key, text)
+  return limits ? `⚠️ Claude didn't report your session and weekly limits this time. What the CLI says:\n\n${out}` : out
+}
+
+// One tiny Haiku answer, for the limits that come with it. Empty when there are none.
+// A run refused because a limit is reached still reports them, so how it ended does
+// not matter.
+function askPlanLimits(timeoutMs = 30_000): Promise<PlanLimit[]> {
+  const args = ['-p', 'ok', '--model', 'haiku', '--system-prompt', 'Reply with OK.', ...STATELESS_NOTOOLS,
+    '--settings', '{"alwaysThinkingEnabled":false}', '--output-format', 'stream-json', '--verbose']
+  return new Promise(resolve => {
+    const child = spawn(CLAUDE_BIN, args, { cwd: statelessCwd(), env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = '', err = ''
+    const kill = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
+    child.stdout.on('data', d => { out += d })
+    child.stderr.on('data', d => { err += d })
+    child.on('error', e => { clearTimeout(kill); console.error(`[usage] limits: ${e}`); resolve([]) })
+    child.on('close', code => {
+      clearTimeout(kill)
+      for (const line of out.split('\n')) for (const ev of parseStreamLine(line, { progressDetail: false }))
+        if (ev.kind === 'result' && ev.usage) recordUsage({ ...ev.usage, kind: 'usage', ok: !ev.isError })
+      const limits = planLimitsOf(out)
+      if (!limits.length) console.error(`[usage] no limits reported (exit ${code}): ${(err.trim() || out.trim().split('\n').pop() || '').slice(0, 300)}`)
+      resolve(limits)
+    })
+  })
+}
+
+async function forwardPassthrough(ctx: Context, threadId: number | undefined, key: string, text: string): Promise<string> {
   const cwd = resolveCwd(ctx, threadId)
   const res = await runStreaming(ctx, threadId, key, passthroughCommand(text), cwd, sessions[key]?.sessionId, modeFor(key), modelFor(key), { silent: true, tasksTools: false, kind: 'passthrough' })
   return res.text
@@ -7239,7 +7275,8 @@ bot.on('message', async ctx => {
       `/logo bot|group — set the bot's avatar / this group's photo\n` +
       `/get <path> — send a file from this topic's directory back to you\n` +
       `/cwd <abs-path> — set this topic's working directory\n/status — session id + directory + mode\n/stats — what this bot has used across all its topics (tokens, runs, cost estimate)\n\n` +
-      `Claude's own commands, forwarded as-is:\n${[...PASSTHROUGH].join(' · ')}\n\n` +
+      `/usage — how much of your session and weekly limits is used\n` +
+      `Claude's own commands, forwarded as-is:\n${[...PASSTHROUGH].filter(c => c !== '/usage').join(' · ')}\n\n` +
       `Bring existing Claude sessions in from the IDE/CLI:\n` +
       `/sessions <dir…> — list the sessions stored for one or more directories\n` +
       `/fork [name] — continue this conversation in a second topic, from here (same directory)\n` +
@@ -8012,7 +8049,8 @@ bot.on('message', async ctx => {
     return
   }
   // Client-side CLI commands (/usage, /cost, …) — forward them rather than
-  // rejecting: `claude -p "/usage"` answers them for free, without a turn.
+  // rejecting: `claude -p "/cost"` answers them for free, without a turn. (/usage takes
+  // one tiny answer: see runPassthrough.)
   if (PASSTHROUGH.has(cmd)) {
     // In a group, to the asker alone: a private "checking" at once (the reply window is
     // 15 seconds, a CLI start is not far off), edited into the report.
@@ -8699,7 +8737,7 @@ const BOT_COMMANDS: { command: string; description: string; is_ephemeral?: boole
   { command: 'sessions', description: 'List past Claude sessions to bind' },
   { command: 'history', description: 'Re-post the last turns of this session' },
   { command: 'get', description: "Send a file from this topic's directory" },
-  { command: 'usage', description: 'Claude usage (free, no turn)', is_ephemeral: true },
+  { command: 'usage', description: 'Session and weekly limits', is_ephemeral: true },
   { command: 'stats', description: "This bot's Claude usage across all its topics", is_ephemeral: true },
   { command: 'live', description: 'A private link to a live voice call on this session', is_ephemeral: true },
   { command: 'whoami', description: 'Your user, chat and topic ids', is_ephemeral: true },

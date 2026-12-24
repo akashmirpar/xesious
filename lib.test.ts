@@ -14,7 +14,7 @@ import {
   parseIdList, keyFor, sanitize, encodeCwd, projectFolders, outboxLimitLine, parseDirs, getPathArg, transferText, transferWorthShowing,
   allowedModes, normalizeMode, permissionArgs,
   normalizeModel, MODEL_DEFAULT,
-  toolStep, renderSteps, renderStepsHtml, parseStreamLine, THINKING, type Step, runTitle,
+  toolStep, renderSteps, renderStepsHtml, parseStreamLine, planLimitsOf, planLimitsText, THINKING, type Step, runTitle,
   needsRich, escapeMoneyDollars, conflictAdvice, normalizeEffort, EFFORT_LEVELS, EFFORT_DEFAULT,
   markdownToHtml, htmlDocument, previewCut, transcriptSpeech, lastEffortFrom, needsReplyLink,
   speechBlocks, speechify, speechText, speechUnits, speechChunkSeconds, SPEECH_GAPS,
@@ -814,6 +814,36 @@ describe('renderStepsHtml (pre-10.1 fallback)', () => {
     const out = renderStepsHtml([{ label: 'x', detail: 'y'.repeat(50) }], { progressDetail: true, detailMax: 10 })
     expect(out).toContain('yyyyyyyyyy…')
     expect(out).not.toContain('y'.repeat(11))
+  })
+})
+
+describe('the plan limits a run reports', () => {
+  const event = (unifiedWindows: unknown) => JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows } })
+  const at = (iso: string) => Date.parse(iso) / 1000
+
+  test('read from the stream, session first, whatever else is in it', () => {
+    const out = ['{"type":"system","subtype":"init"}', 'not json', event({
+      seven_day: { utilization: 0.36, resetsAt: 200 }, seven_day_other: { utilization: 0.5 }, five_hour: { utilization: 0.14, resetsAt: 100 },
+    }), '{"type":"result","is_error":true}', ''].join('\n')
+    expect(planLimitsOf(out)).toEqual([
+      { window: 'five_hour', used: 0.14, resetsAt: 100 }, { window: 'seven_day', used: 0.36, resetsAt: 200 }, { window: 'seven_day_other', used: 0.5, resetsAt: undefined },
+    ])
+  })
+  test('none when the login has none, or the numbers are missing', () => {
+    expect(planLimitsOf('{"type":"result"}\nnull\n')).toEqual([])
+    expect(planLimitsOf('{"type":"rate_limit_event"}')).toEqual([])
+    expect(planLimitsOf(event({ five_hour: { status: 'allowed' }, seven_day: null }))).toEqual([])
+  })
+  test('shown with how much is used and when it resets', () => {
+    const now = Date.parse('2026-03-02T18:40:00Z')
+    const t = planLimitsText([{ window: 'five_hour', used: 0.09, resetsAt: at('2026-03-02T23:10:00Z') },
+      { window: 'seven_day', used: 1, resetsAt: at('2026-03-05T20:10:00Z') }, { window: 'seven_day_other', used: 0.5 }], now)
+    expect(t).toBe('**Session (5 hours)**\n▰▱▱▱▱▱▱▱▱▱ 9% used\nResets in 4h 30m (2 Mar, 23:10 UTC)\n\n' +
+      '**Week (all models)**\n▰▰▰▰▰▰▰▰▰▰ 100% used\nResets in 3d 1h (5 Mar, 20:10 UTC)\n\n' +
+      '**seven day other**\n▰▰▰▰▰▱▱▱▱▱ 50% used')
+  })
+  test('a reset already past reads as now, not as negative time', () => {
+    expect(planLimitsText([{ window: 'five_hour', used: 0.2, resetsAt: 100 }], 200_000)).toContain('Resets in 0m')
   })
 })
 

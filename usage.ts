@@ -20,7 +20,7 @@ import type { RunUsage } from './lib'
 // One run's usage, with what the ledger needs to say whose it was.
 export interface UsageEvent extends RunUsage {
   // turn | bg | auto | private | passthrough | compact | fanout | task | handoff |
-  // judge | filter | recall | digest | voice | live | chore
+  // judge | filter | recall | digest | voice | live | usage (what /usage asks) | chore
   kind: string
   chat?: string
   thread?: number

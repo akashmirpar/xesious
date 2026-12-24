@@ -200,6 +200,18 @@ async function main() {
 
   initLine()
 
+  // /usage's one-word answer: the plan's limits come with it, as the real CLI's do
+  // (captured 2026-12-24, 2.1.358), unless the test says this login has none.
+  if (val('--system-prompt') === 'Reply with OK.') {
+    if (!process.env.XESIOUS_STUB_NO_LIMITS) {
+      const resetsAt = Math.floor(Date.now() / 1000) + 2 * 3600
+      emit({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt, rateLimitType: 'five_hour', unifiedWindows: {
+        five_hour: { utilization: 0.14, resetsAt, status: 'allowed' }, seven_day: { utilization: 0.36, resetsAt: resetsAt + 86400, status: 'allowed' } } } })
+    }
+    result({ result: 'OK' })
+    return
+  }
+
   // A turn Auto mode started on its own. stubSILENT in the conversation makes the
   // model decline, the way a real one does when it has nothing to add.
   if (/This topic is in Auto mode/.test(rawPrompt)) {

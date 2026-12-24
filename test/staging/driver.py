@@ -2755,6 +2755,9 @@ async def feature_usage_refreshes_in_place(client, bot):
     # edit, which makes the button look broken exactly when it is working.
     if "updated" not in before_text:
         problems.append("the report carries no 'updated HH:MM:SS' stamp")
+    # The limits, which `claude -p "/usage"` leaves out under a long-lived token.
+    if not re.search(r"Session[\s\S]*\d+% used[\s\S]*Week[\s\S]*\d+% used", before_text):
+        problems.append(f"the session and weekly limits are missing: {before_text[:200]!r}")
     # A passthrough takes no model turn, so it must not flash an Interrupt status.
     if any(is_status(reply_text(m)) for m in raw):
         problems.append("a '💭 Thinking…' status was posted for a command that runs no model turn")
