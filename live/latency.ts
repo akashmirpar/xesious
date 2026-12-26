@@ -21,7 +21,7 @@ export function requestTimings(lines: TraceLine[]): RequestTiming[] {
   const close = () => { if (cur) { const { sentAt: _, ...r } = cur; out.push(r) } cur = undefined }
   for (const l of lines) {
     const msg = String(l.msg ?? '')
-    if (l.stage === 'soniox') {
+    if (l.stage === 'soniox' || l.stage === 'tinyasr') {
       const q = /^(\d+) ms of quiet in the audio: ending the piece/.exec(msg) ?? /have been quiet (\d+) ms while others talk/.exec(msg)
       if (q) { pieceEnd = l.ms; quiet = Number(q[1]); wentOn = false }
       continue

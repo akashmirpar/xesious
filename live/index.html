@@ -204,6 +204,8 @@
   #listen .seg button small{font:400 12px/1.3 inherit;font-family:inherit;color:var(--hint)}
   #listen .seg button.on{background:var(--accent)} #listen .seg button.on small{color:rgba(255,255,255,.82)}
   #listen .as{display:flex;flex-direction:column;gap:12px}
+  #engineRow{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--hint)}
+  #engineRow[hidden]{display:none}
   #listen .as[hidden]{display:none}
   #listen .field{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--hint)}
   #listen .field input{font:15px/1.3 inherit;font-family:inherit;color:var(--text);background:rgba(0,0,0,.2);border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:9px 11px;outline:none;unicode-bidi:plaintext}
@@ -283,6 +285,12 @@
   <div class="as" id="asOnly">
     <label class="field">Wake word<input id="wakeIn" dir="auto" autocomplete="off" spellcheck="false" enterkeyhint="done"><small>At the start of a sentence (“Lucy, …”) or at its end (“…, Lucy”). Several spellings, separated by commas.</small></label>
   </div>
+  <div id="engineRow" hidden>Hears with
+    <div class="seg">
+      <button data-engine="soniox"><span>☁️ Soniox</span><small>Cloud · tells voices apart</small></button>
+      <button data-engine="tinyasr"><span>🖥 tinyasr</span><small>On the server · one voice</small></button>
+    </div>
+  </div>
   <label class="check" id="wakeMicRow"><input type="checkbox" id="wakeMic"><span><span id="wakeMicLabel">Mic on by voice</span><small>While the mic is off, this phone listens for it by itself. Nothing is sent until it hears it.</small></span></label>
 </div>
 <div id="sheet"><div class="q" id="quote"></div><button class="primary" id="isme">This is me</button><button id="sendit">Send this to Claude</button><button id="cancel">Cancel</button></div>
@@ -299,6 +307,10 @@ const NATIVE = window.XesiousNative || null
 let nativeAuto=false, nativeSaid='', nativeMic=false, nativeFresh=false
 function nativePost(m){ try{ NATIVE?.postMessage(JSON.stringify(m)) }catch{} }
 let ws, actx, stt='browser', mainSpeaker=null
+// The server hears the call (Soniox, or tinyasr on the server), or else the browser does.
+// `engines`: the ones the server has, to pick from in "How the call listens".
+let engines=[]
+const serverStt=()=>stt==='soniox' || stt==='tinyasr'
 let micOn=false, talking=false            // mic on (hands-free) / talk held (button or Space)
 let micStream=null, micNode=null, micSrc=null, workletReady=false
 let botSpeaking=false
@@ -390,7 +402,7 @@ function connect(){
     if(typeof ev.data!=='string') return playChunk(ev.data)
     const m=JSON.parse(ev.data)
     switch(m.type){
-      case 'ready': if(NATIVE) trace('in the app', {mic: nativeMic ? 'app' : 'page'}); useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
+      case 'ready': if(NATIVE) trace('in the app', {mic: nativeMic ? 'app' : 'page'}); useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; engines=Array.isArray(m.engines)?m.engines:[]; paintEngine(); paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
         if(m.desk && viewing!==null) ws.send(JSON.stringify({type:'view', topic:viewing}))
         $('#sub').textContent=(m.model||'')+(m.where && !m.desk?'  ·  '+m.where:''); chip('#mode', m.mode); setDot('on')
         if(retry){
@@ -399,9 +411,9 @@ function connect(){
           for(const [,l] of lines){ l.el.onclick=null; l.el.classList.remove('heard') }
           lines.clear(); for(const [r] of answers) answerDone(r, true); answers.clear()
           mainSpeaker=null; chip('#me','')
-          if(started && stt==='soniox') startMic()
+          if(started && serverStt()) startMic()
         }
-        else if(!everReady) sys(stt==='soniox' ? 'connected — Farsi and English; the first voice heard is you (tap any line to change)' : 'connected — browser speech recognition (English)')
+        else if(!everReady) sys(stt==='soniox' ? 'connected — Farsi and English; the first voice heard is you (tap any line to change)' : stt==='tinyasr' ? 'connected — heard on the server (tinyasr), Farsi and English; every voice is you' : 'connected — browser speech recognition (English)')
         retry=0; everReady=true
         if(!started){ if(NATIVE && nativeAuto) nativeStart(); else $('#start').style.display='flex' }
         break
@@ -424,6 +436,13 @@ function connect(){
       case 'mic': if(m.on===false) micOffByVoice(Number(m.ms)||0, m.why); break
       case 'answers': if(m.byVoice && ANSWERS[m.mode] && m.mode!==answersMode){ answersMode=m.mode; try{ localStorage.setItem(answersKey, m.mode) }catch{}; paintAnswers(); if(answersMode!=='voice') hush(); sys(ANSWERS[m.mode]+', switched by voice') } break
       case 'call_mode': if(m.byVoice && MODES[m.mode] && m.mode!==callMode){ callMode=m.mode; try{ localStorage.setItem(modeKey, m.mode) }catch{}; paintMode(); sys(MODES[m.mode].label+' mode, switched by voice') } break
+      case 'engine': {
+        if(Array.isArray(m.engines)) engines=m.engines
+        if(m.error){ sys('Hearing not changed: '+m.error); paintEngine(); break }
+        const was=stt; stt=m.name; paintEngine()
+        if(was!==stt){ mainSpeaker=null; chip('#me',''); sys(stt==='tinyasr' ? 'Now heard on the server (tinyasr): every voice is you' : 'Now heard by Soniox: the first voice heard is you (tap any line to change)') }
+        break
+      }
       case 'others': othersOn=!!m.on; paintMode(); if(tipFor===$('#othersBtn')) showTip(tipFor); break
       case 'called': listening(m.ms||8000); nativePost({type:'phase', name:'listening'}); break
       case 'wake': if('kws' in m){ kwsCfg=m.kws||null; paintWakeMic(); if(kwsModel) kwsRecognizer() } if(Array.isArray(m.words)) wake=m.words; paintMode(); if(m.error) sys('wake word not changed: '+m.error); break
@@ -643,7 +662,7 @@ let kwsLoadMsg='', kwsLoadPct=null
 const hintNow=()=> kwsLoadMsg && kwsLoadShown() ? kwsLoadMsg+' — or tap the mic' : callMode==='assistant' ? `Assistant: say “${wake[0]||'its name'} …” or hold the mic to ask` : HINT
 function paintMode(){
   const b=$('#callmode'); b.textContent=MODES[callMode].label+' ▾'; b.style.display=started?'inline':'none'
-  for(const g of document.querySelectorAll('#listen .seg button')) g.classList.toggle('on', g.dataset.mode===callMode)
+  for(const g of document.querySelectorAll('#listen .seg button[data-mode]')) g.classList.toggle('on', g.dataset.mode===callMode)
   $('#asOnly').hidden=callMode!=='assistant'
   if(document.activeElement!==$('#wakeIn')) $('#wakeIn').value=wake.join(', ')
   $('#hint').classList.toggle('tap', started)
@@ -655,6 +674,15 @@ function paintMode(){
   o.setAttribute('aria-label', o.dataset.tip)
   for(const g of document.querySelectorAll('#start .modes button')) g.classList.toggle('last', g.dataset.mode===callMode)
   if(!mutedOn) $('#hint').textContent=hintNow()
+}
+// Soniox or tinyasr: shown only when the server has both; the server keeps the choice.
+function paintEngine(){
+  $('#engineRow').hidden=!(serverStt() && engines.length>1)
+  for(const g of document.querySelectorAll('#engineRow button')) g.classList.toggle('on', g.dataset.engine===stt)
+}
+for(const g of document.querySelectorAll('#engineRow button')) g.onclick=()=>{
+  if(g.dataset.engine===stt) return
+  try{ ws?.send(JSON.stringify({type:'engine', name:g.dataset.engine})) }catch{}
 }
 function setCallMode(m){
   if(!MODES[m]) return
@@ -674,7 +702,7 @@ $('#callmode').onclick=()=>openListen(!$('#listen').classList.contains('open'))
 $('#hint').addEventListener('click', ()=>{ if(started) openListen(true) })
 $('#listenClose').onclick=$('#listenBack').onclick=()=>openListen(false)
 addEventListener('keydown', e=>{ if(e.key==='Escape') openListen(false) })
-for(const g of document.querySelectorAll('#listen .seg button')) g.onclick=()=>{
+for(const g of document.querySelectorAll('#listen .seg button[data-mode]')) g.onclick=()=>{
   if(g.dataset.mode===callMode) return
   setCallMode(g.dataset.mode)
   sys(callMode==='assistant' ? `Assistant mode: I act only when you say “${wake[0]}” or hold the mic` : 'Interactive mode: I answer everything you say')
@@ -755,7 +783,7 @@ function micOffByVoice(ms, why){
 }
 function talk(on){
   if(talking===on) return; talking=on; paint(); vibrate(on?12:6)
-  if(stt==='soniox') ws?.send(JSON.stringify({type:'hold', on}))
+  if(serverStt()) ws?.send(JSON.stringify({type:'hold', on}))
   else { on ? startRec() : (micOn ? null : stopRec()) }
 }
 let pressTimer=null, pressHeld=false
@@ -781,7 +809,7 @@ async function startCall(m, micOnNow=true){
   $('#start').style.display='none'; started=true; setCallMode(m)
   actx = actx || new (window.AudioContext||window.webkitAudioContext)()
   if(actx.state==='suspended') await actx.resume()
-  if(stt==='soniox'){ if(await startMic()){ if(micOnNow) setMic(true); else { nativeState(); startSpotting() } } } else { browserStt(); setMic(true) }
+  if(serverStt()){ if(await startMic()){ if(micOnNow) setMic(true); else { nativeState(); startSpotting() } } } else { browserStt(); setMic(true) }
 }
 
 // ---- fallback: the browser's own speech recognition (no Soniox key on the server) ----
@@ -892,9 +920,9 @@ const wakeMicKey='xesious-live-wake-mic'
 let wakeMicOn=true
 try{ wakeMicOn=localStorage.getItem(wakeMicKey)!=='off' }catch{}
 const wakeSays=()=>{ const t=(kwsCfg?.phrases||[])[0]; return t ? t.replace(/\b\w/g,c=>c.toUpperCase()) : 'Hey Lucy' }
-const spotOn=()=>!!kwsCfg && wakeMicOn && !kwsFailed && stt==='soniox'
+const spotOn=()=>!!kwsCfg && wakeMicOn && !kwsFailed && serverStt()
 function paintWakeMic(){
-  $('#wakeMicRow').classList.toggle('show', !!kwsCfg && stt==='soniox')
+  $('#wakeMicRow').classList.toggle('show', !!kwsCfg && serverStt())
   $('#wakeMic').checked=wakeMicOn; $('#wakeMicLabel').textContent='Mic on by voice: “'+wakeSays()+'”'
   nativeWake()
 }

@@ -39,7 +39,8 @@ import { fileURLToPath } from 'node:url'
 import type { ServerWebSocket } from 'bun'
 import { linkExpired, claimDevice, ownLink } from './access'
 import { drainSentences } from './sentences'
-import { SonioxStream, TokenTracker, type Turn } from './soniox'
+import { SonioxStream, TokenTracker, type Hearing, type Turn } from './soniox'
+import { TinyAsrStream } from './tinyasr'
 import { requestTimings, summarize, latencyLine, readTrace } from './latency'
 import { decideFast, fastAction, fastWorthAsking, type FastResult } from './fast'
 import { OpusIn, isOpus } from './opus'
@@ -100,7 +101,8 @@ const LINKS_FILE = process.env.LIVE_LINKS_FILE || join(HERE, '..', 'state', 'liv
 const PREFS_FILE = process.env.LIVE_PREFS_FILE || join(dirname(LINKS_FILE), 'live-prefs.json')
 const WAKE_DEFAULT = process.env.LIVE_WAKE_WORDS || 'Lucy, Lucie, لوسی'
 const parseWake = (s: string) => s.split(/[,،\n]/).map(w => w.trim().slice(0, 40)).filter(Boolean).slice(0, 10)
-function loadPrefs(): Record<string, { wake?: string[]; others?: boolean }> {
+type Prefs = { wake?: string[]; others?: boolean; stt?: string }
+function loadPrefs(): Record<string, Prefs> {
   try { const p = JSON.parse(readFileSync(PREFS_FILE, 'utf8')); return p && typeof p === 'object' ? p : {} } catch { return {} }
 }
 function wakeFor(who: string): string[] {
@@ -110,7 +112,7 @@ function wakeFor(who: string): string[] {
 }
 // Whether others on the call may call it by name in Assistant mode: off unless set.
 function othersFor(who: string): boolean { const p = loadPrefs(); return Object.hasOwn(p, who) && p[who]?.others === true }
-function savePref(who: string, patch: { wake?: string[]; others?: boolean }): void {
+function savePref(who: string, patch: Prefs): void {
   const p = loadPrefs()
   p[who] = { ...(Object.hasOwn(p, who) ? p[who] : {}), ...patch }
   try { const tmp = `${PREFS_FILE}.${process.pid}.tmp`; writeFileSync(tmp, JSON.stringify(p, null, 2), { mode: 0o600 }); renameSync(tmp, PREFS_FILE) }
@@ -135,6 +137,34 @@ const SONIOX = {
   endpointMs: Number(process.env.LIVE_ENDPOINT_MS ?? 0),
   // Words Soniox should expect (its "context"). None unless set.
   terms: (process.env.LIVE_TERMS ?? '').split(',').map(s => s.trim()).filter(Boolean),
+}
+// Or the call is heard on this server, with tinyasr (live/tinyasr.ts): no key, no cloud,
+// but one voice (no telling people apart) and one language a sentence. Installed by
+// live/tinyasr/setup.sh into state/tinyasr.
+const TINYASR_DIR = process.env.LIVE_TINYASR_DIR || join(dirname(LINKS_FILE), 'tinyasr')
+const TINYASR = {
+  bin: process.env.LIVE_TINYASR_BIN || join(TINYASR_DIR, 'xesious-tinyasr'),
+  models: process.env.LIVE_TINYASR_MODELS || join(TINYASR_DIR, 'models'),
+  languages: SONIOX.languages,
+  // Measured on this server's calls (2026-12-26): ~45% of one core a call, words final
+  // 0.3–2 s after the server ends the piece.
+  args: (process.env.LIVE_TINYASR_ARGS ?? '--threads 2 --beam 1 --low-cpu').split(/\s+/).filter(Boolean),
+}
+// Which hears the call: LIVE_STT (soniox or tinyasr) for everyone, unless the person
+// picked the other on the page ("How the call listens"), kept across calls. The first
+// one there is when it isn't set or isn't there; the browser's own when neither is.
+type Engine = 'soniox' | 'tinyasr'
+const STT_DEFAULT = process.env.LIVE_STT || ''
+function engines(): Engine[] {
+  const e: Engine[] = []
+  if (SONIOX_KEY) e.push('soniox')
+  if (existsSync(TINYASR.bin) && existsSync(TINYASR.models)) e.push('tinyasr')
+  return e
+}
+function engineFor(who: string): Engine | undefined {
+  const have = engines(), p = loadPrefs()
+  const mine = Object.hasOwn(p, who) ? p[who]?.stt : undefined
+  return have.find(e => e === mine) ?? have.find(e => e === STT_DEFAULT) ?? have[0]
 }
 const END_SILENCE_MS = Number(process.env.LIVE_END_SILENCE_MS ?? 1300)
 // A page that has sent nothing for this long is gone, whatever the connection says:
@@ -342,7 +372,7 @@ type Held = { texts: string[]; ids: number[]; since: number; timer?: ReturnType<
 type Conn = {
   authed: boolean; uuid?: string; cwd: string; model?: string; sessionId?: string; permission?: string[]
   run?: RunHandle; gen: number; queue: Req[]; reqs: number
-  call?: CallState; rec?: CallRecorder; stt?: SonioxStream; tracker?: TokenTracker
+  call?: CallState; rec?: CallRecorder; stt?: Hearing; engine?: Engine; tracker?: TokenTracker
   held: boolean; heldUntilFinal: boolean; endedFor?: number; hold: Held; speakStop?: () => void
   // The request running now: when it started, and whether Claude has said anything.
   current?: { req: Req; at: number; answered: boolean }
@@ -900,20 +930,23 @@ function sonioxTerms(wake: string[]): string[] {
   return [...new Set(t)].slice(0, 50)
 }
 function startHearing(ws: WS) {
-  const rec = ws.data.rec!, call = ws.data.call!
+  const rec = ws.data.rec!, call = ws.data.call!, engine = ws.data.engine!
   const tracker = ws.data.tracker = new TokenTracker()
   let firstWords = true
-  ws.data.stt = new SonioxStream({ ...SONIOX, key: SONIOX_KEY, terms: sonioxTerms(call.wake) }, {
-    connected: n => {
+  const handlers = {
+    connected: (n: number) => {
       tracker.reset(); ws.data.endedFor = undefined
       if (n > 1 && call.main !== null) { call.reset(); out(ws, { type: 'main', speaker: null }); out(ws, { type: 'status', text: 'reconnected to speech recognition — the first voice now is "you" again (tap a line to change)' }) }
-      rec.trace('soniox', n > 1 ? 'reconnected; speaker numbers start over' : 'connected', { model: SONIOX.model, languages: SONIOX.languages, endpoint_ms: SONIOX.endpointMs, end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS })
+      const timing = { end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS }
+      rec.trace(engine, n > 1 ? (engine === 'soniox' ? 'reconnected; speaker numbers start over' : 'started again') : engine === 'soniox' ? 'connected' : 'started', engine === 'soniox'
+        ? { model: SONIOX.model, languages: SONIOX.languages, endpoint_ms: SONIOX.endpointMs, ...timing }
+        : { languages: TINYASR.languages, args: TINYASR.args, ...timing })
     },
-    status: s => { rec.trace('soniox', s); out(ws, { type: 'status', text: s }) },
-    fatal: s => { rec.trace('soniox', `stopped: ${s}`); out(ws, { type: 'status', text: `speech recognition stopped: ${s}` }) },
-    message: m => {
+    status: (s: string) => { rec.trace(engine, s); out(ws, { type: 'status', text: s }) },
+    fatal: (s: string) => { rec.trace(engine, `stopped: ${s}`); out(ws, { type: 'status', text: `speech recognition stopped: ${s}` }) },
+    message: (m: import('./soniox').SonioxMessage) => {
       const r = tracker.push(m)
-      if (firstWords && r.live.length) { firstWords = false; rec.trace('soniox', 'first words back', { text: r.live.map(t => t.text).join(' ') }) }
+      if (firstWords && r.live.length) { firstWords = false; rec.trace(engine, 'first words back', { text: r.live.map(t => t.text).join(' ') }) }
       out(ws, { type: 'live', turns: r.live.map(t => ({ ...t, role: ws.data.held || t.speaker === call.main ? 'me' : 'other' })) })
       // Called by name and now saying the request: keep waiting for it.
       if (call.main !== null && tracker.openWordEnd(call.main) !== null) call.keepArmed()
@@ -949,9 +982,12 @@ function startHearing(ws: WS) {
         if (mine !== null && others !== null && others > mine && q !== null && q >= END_SILENCE_MS) why = `you (speaker ${call.main}) have been quiet ${q} ms while others talk`
       }
       const end = tracker.openWordEnd()
-      if (why && end !== ws.data.endedFor) { ws.data.endedFor = end ?? undefined; rec.trace('soniox', `${why}: ending the piece`); ws.data.stt!.finalize() }
+      if (why && end !== ws.data.endedFor) { ws.data.endedFor = end ?? undefined; rec.trace(engine, `${why}: ending the piece`); ws.data.stt!.finalize() }
     },
-  })
+  }
+  ws.data.stt = engine === 'tinyasr'
+    ? new TinyAsrStream({ ...TINYASR, terms: sonioxTerms(call.wake) }, handlers)
+    : new SonioxStream({ ...SONIOX, key: SONIOX_KEY, terms: sonioxTerms(call.wake) }, handlers)
 }
 
 // The wake phrase, said clearly: an unclear "Hi, Lucy." (0.66) from someone nearby
@@ -1139,7 +1175,7 @@ function audioIn(ws: WS, pcm: Uint8Array) {
     const voiceAt = vad.position - quiet
     if (voiceAt !== ws.data.endedForVoice) {
       ws.data.endedForVoice = voiceAt
-      ws.data.rec?.trace('soniox', `${Math.round(quiet)} ms of quiet in the audio: ending the piece`, { noise_floor: Math.round(vad.noiseFloor) })
+      ws.data.rec?.trace(ws.data.engine ?? 'soniox', `${Math.round(quiet)} ms of quiet in the audio: ending the piece`, { noise_floor: Math.round(vad.noiseFloor) })
       ws.data.stt.finalize()
     }
   }
@@ -1178,20 +1214,22 @@ function onMessage(ws: WS, raw: string | Buffer) {
         Object.assign(ws.data, { authed: true, uuid: msg.uuid, cwd: link.cwd, model: link.model, sessionId: link.sessionId, permission: permissionArgs(link), answers: answersFrom(msg.answers) ?? 'voice' })
         ws.data.call = new CallState()
         ws.data.vad = new Vad()
+        ws.data.me = link.user?.id
+        const engine = ws.data.engine = engineFor(prefsKey(ws))
         ws.data.rec = new CallRecorder(CALLS_DIR, msg.uuid, {
-          topic: link.key, cwd: link.cwd, model: link.model || DEFAULT_MODEL, permission: ws.data.permission, stt: SONIOX_KEY ? 'soniox' : 'browser',
-          soniox: SONIOX_KEY ? { model: SONIOX.model, languages: SONIOX.languages, endpoint_ms: SONIOX.endpointMs, end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS } : undefined,
+          topic: link.key, cwd: link.cwd, model: link.model || DEFAULT_MODEL, permission: ws.data.permission, stt: engine ?? 'browser',
+          ...(engine === 'tinyasr' ? { tinyasr: { languages: TINYASR.languages, args: TINYASR.args, end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS } } : {}),
+          soniox: engine === 'soniox' ? { model: SONIOX.model, languages: SONIOX.languages, endpoint_ms: SONIOX.endpointMs, end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS } : undefined,
           agent: String(msg.agent || '').slice(0, 300),
         })
         ws.data.rec.trace('auth', device === 'bound' ? 'link opened; this device now holds it' : 'link opened by its device', { answers: ws.data.answers, edge: ws.data.edge ?? 'direct', ...(msg.net && typeof msg.net === 'object' ? { net: msg.net } : {}) })
         startEvents(ws)
         stampUsed(msg.uuid)
         ws.data.photoKey = randomUUID(); photoKeys.set(ws.data.photoKey, msg.uuid)
-        ws.data.me = link.user?.id
         ws.data.call.mode = modeFrom(msg.mode) ?? 'interactive'
         ws.data.call.wake = wakeFor(prefsKey(ws))
         ws.data.call.othersMayCall = othersFor(prefsKey(ws))
-        if (SONIOX_KEY) startHearing(ws)   // after the wake words: Soniox is told to expect them
+        if (engine) startHearing(ws)   // after the wake words: it is told to expect them
         ws.data.rec.trace('page', `mode: ${ws.data.call.mode}`, { wake: ws.data.call.wake, others_may_call: ws.data.call.othersMayCall })
         // While open: the link is in use; and a link revoked (a new /live) or expired
         // closes the page, not just its next turn.
@@ -1201,7 +1239,7 @@ function onMessage(ws: WS, raw: string | Buffer) {
           ws.data.topicsTimer = setInterval(() => { if (!linkHolds(ws)) return; stampUsed(ws.data.uuid); void sendTopics(ws) }, TOPICS_EVERY_MS)
         } else ws.data.topicsTimer = setInterval(() => { if (linkHolds(ws)) stampUsed(ws.data.uuid) }, 60_000)
         const mode = ws.data.permission!.includes('--dangerously-skip-permissions') ? 'bypass' : ws.data.permission![ws.data.permission!.indexOf('--permission-mode') + 1]
-        out(ws, { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: SONIOX_KEY ? 'soniox' : 'browser', audio: OPUS_OK ? ['pcm', 'opus'] : ['pcm'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(SONIOX_KEY && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) })
+        out(ws, { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: engine ?? 'browser', engines: engines(), audio: OPUS_OK ? ['pcm', 'opus'] : ['pcm'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(engine && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) })
         return
       }
       if (!ws.data.authed) return
@@ -1261,9 +1299,25 @@ function onMessage(ws: WS, raw: string | Buffer) {
           if (!w.length) { out(ws, { type: 'wake', words: call.wake, error: 'needs at least one word' }); return }
           call.wake = w
           savePref(prefsKey(ws), { wake: w })
-          rec.trace('page', 'wake words changed (Soniox expects them from its next connection)', { wake: w })
+          rec.trace('page', `wake words changed (${ws.data.engine === 'tinyasr' ? 'tinyasr listens for them now' : 'Soniox expects them from its next connection'})`, { wake: w })
           ws.data.stt?.setTerms(sonioxTerms(w))
-          out(ws, { type: 'wake', words: w, ...(SONIOX_KEY ? { kws: kwsFor(w) ?? null } : {}) })
+          out(ws, { type: 'wake', words: w, ...(ws.data.engine ? { kws: kwsFor(w) ?? null } : {}) })
+          return
+        }
+        // Which hears the call, Soniox or tinyasr: this person's, kept. Changed now, mid-call:
+        // the words of the piece still open are lost, and the first voice is "you" again.
+        case 'engine': {
+          const have = engines(), e = have.find(x => x === msg.name)
+          if (!e || !ws.data.engine) { out(ws, { type: 'engine', name: ws.data.engine ?? 'browser', engines: have, error: `${String(msg.name).slice(0, 20)} is not set up on this server` }); return }
+          savePref(prefsKey(ws), { stt: e })
+          if (e !== ws.data.engine) {
+            rec.trace('page', `hearing now with ${e}, was ${ws.data.engine}`)
+            ws.data.stt?.close(); ws.data.stt = undefined
+            ws.data.engine = e
+            if (call.main !== null) { call.reset(); out(ws, { type: 'main', speaker: null }) }
+            startHearing(ws)
+          }
+          out(ws, { type: 'engine', name: e, engines: have })
           return
         }
         // Whether others on the call may call it by name (Assistant mode): this person's, kept.
@@ -1415,4 +1469,4 @@ process.on('unhandledRejection', e => console.error(`[live] unhandled: ${e insta
 
 if (TTS && /^paradee$/i.test(ENGLISH_VOICE)) paradeeWorker = new VoiceWorker('paradee', [PARADEE_PY, join(HERE, 'paradee_worker.py')], voiceEnv())
 if (TTS && /^kokoro$/i.test(ENGLISH_VOICE)) kokoroWorker = new VoiceWorker('kokoro', ['python3', join(HERE, 'worker.py')], voiceEnv())
-console.log(`[live] voice server on http://127.0.0.1:${server.port}  links=${LINKS_FILE}  hearing=${SONIOX_KEY ? `soniox ${SONIOX.model}` : 'browser'}  fast=${FAST_ON ? FAST.models[0] : 'off'}`)
+console.log(`[live] voice server on http://127.0.0.1:${server.port}  links=${LINKS_FILE}  hearing=${engines().map(e => e === 'soniox' ? `soniox ${SONIOX.model}` : 'tinyasr').join(' or ') || 'browser'}${STT_DEFAULT ? ` (default ${STT_DEFAULT})` : ''}  fast=${FAST_ON ? FAST.models[0] : 'off'}`)

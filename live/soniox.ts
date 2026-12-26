@@ -105,6 +105,16 @@ export function configMessage(c: SonioxConfig): Record<string, unknown> {
   return m
 }
 
+// What the call needs from its hearing, Soniox or tinyasr (live/tinyasr.ts): audio in,
+// "end the piece now", the words to expect, and how much audio it has been sent.
+export interface Hearing {
+  send(pcm: Uint8Array): void
+  finalize(): void
+  close(): void
+  setTerms(terms: string[]): void
+  readonly sentMs: number
+}
+export type HearingHandlers = Handlers
 type Handlers = {
   message: (m: SonioxMessage) => void
   // A new connection: speaker numbers start over.
@@ -119,7 +129,7 @@ const MAX_QUEUED_BYTES = 16000 * 2 * 15   // 15 s of audio while (re)connecting
 
 // One Soniox connection for a call, opened on the first audio, reconnected with
 // backoff after failures. Audio sent while it connects is queued (up to 15 s).
-export class SonioxStream {
+export class SonioxStream implements Hearing {
   private ws: WebSocket | null = null
   private open = false
   private closed = false

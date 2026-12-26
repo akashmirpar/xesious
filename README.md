@@ -588,6 +588,15 @@ this is for holding a conversation.
   (`live/call.ts`). Hands-free streams the
   whole time the page is open, which Soniox bills. Without the key, the browser's
   own recognition is used (English only).
+- **Or heard on the server, with tinyasr** (no key, no cloud): after
+  `live/tinyasr/setup.sh`, the page's *How the call listens* has **Hears with:
+  ☁️ Soniox / 🖥 tinyasr**, kept for each person; `LIVE_STT=tinyasr` (or `soniox`)
+  in `.env` picks the default. [tinyasr](https://github.com/dkaraush/tinyasr) runs
+  in its own process per call (`live/tinyasr`, Rust, GPL-3.0; ~45% of one core),
+  English and Farsi, one language a sentence (tinylid picks it, and a sentence in
+  the other is decoded again in it). It doesn't tell people apart: every voice is
+  you. `LIVE_TINYASR_ARGS` (default `--threads 2 --beam 1 --low-cpu`) trades speed
+  for accuracy.
 - **Two modes, picked with the start buttons** (the last one used is marked) and
   switched any time with the chip in the header:
   - **🎙 Interactive:** it answers everything you say; other voices are shown and go
@@ -690,4 +699,5 @@ this is for holding a conversation.
   runs `claude` itself on the topic's session, without the bot's tools.
 
 Setup: `voice/setup.sh` (Paradee) for English answers, `SONIOX_API_KEY` in `.env`
-for hearing and the Farsi voice; then `/live`.
+for hearing and the Farsi voice (or `live/tinyasr/setup.sh` to hear on the
+server); then `/live`.

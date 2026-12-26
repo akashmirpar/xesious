@@ -40,3 +40,7 @@ __pycache__/
 .venv/
 # isolated pip --target dir (alt to venv)
 test/staging/.deps/
+
+# tinyasr's source (live/tinyasr/setup.sh links it here) and a local build
+live/tinyasr/vendor/
+live/tinyasr/target/

@@ -1,0 +1,19 @@
+[package]
+name = "xesious-tinyasr"
+version = "0.1.0"
+edition = "2024"
+# tinyasr is GPL-3.0-or-later, so this helper is too. It runs as its own process: the
+# live server talks to it over a pipe and links nothing of it.
+license = "GPL-3.0-or-later"
+publish = false
+description = "The live call's hearing with tinyasr (on this server, no cloud): 16 kHz audio in, words out as JSON lines"
+
+[dependencies]
+# setup.sh puts tinyasr's source here (pinned, without its 1.3 GB of models)
+tinyasr = { path = "vendor/tinyasr" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
