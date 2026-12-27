@@ -321,6 +321,7 @@ class CallService : Service() {
                     JSONObject().put("type", "hello")
                         .put("autostart", startedOnce || fresh).put("fresh", fresh && !startedOnce)
                         .put("mic", if (appMic) "app" else "page")
+                        .put("stt", prefs.stt)
                 )
                 log("app ready (Android ${Build.VERSION.RELEASE}, ${Build.MODEL})")
             }

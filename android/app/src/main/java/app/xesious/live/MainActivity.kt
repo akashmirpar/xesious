@@ -259,6 +259,24 @@ class MainActivity : Activity() {
         col.addView(checkbox("Use the app's own mic and wake word instead of the page's (experimental)", prefs.appMic) { prefs.appMic = it })
         col.addView(text("A change applies to the next call.", 13f, color = DIM))
 
+        col.addView(text("Hears with", 17f, bold = true), margins(top = 20))
+        val hears = RadioGroup(this)
+        for ((key, label) in listOf(
+            "" to "The one used last",
+            "soniox" to "Soniox: the cloud, tells voices apart",
+            "tinyasr" to "tinyasr: on the server, every voice is you",
+        )) {
+            val r = RadioButton(this)
+            r.id = View.generateViewId()
+            r.text = label
+            r.setTextColor(Color.WHITE)
+            r.isChecked = prefs.stt == key
+            r.setOnCheckedChangeListener { _, on -> if (on) prefs.stt = key }
+            hears.addView(r)
+        }
+        col.addView(hears)
+        col.addView(text("Picked as a call starts, for the whole call. If the server is set to only one, it uses that one.", 13f, color = DIM))
+
         col.addView(text("Claude", 17f, bold = true), margins(top = 20))
         col.addView(text("If Claude is signed out on the server, it can't answer. Sign it in again from here: the sign-in link comes to you in Telegram, and you send back the code it shows.", 13f, color = DIM))
         col.addView(button("Sign in to Claude again") {

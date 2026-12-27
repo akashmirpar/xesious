@@ -589,9 +589,10 @@ this is for holding a conversation.
   whole time the page is open, which Soniox bills. Without the key, the browser's
   own recognition is used (English only).
 - **Or heard on the server, with tinyasr** (no key, no cloud): after
-  `live/tinyasr/setup.sh`, the page's *How the call listens* has **Hears with:
-  ☁️ Soniox / 🖥 tinyasr**, kept for each person; `LIVE_STT=tinyasr` (or `soniox`)
-  in `.env` picks the default. [tinyasr](https://github.com/dkaraush/tinyasr) runs
+  `live/tinyasr/setup.sh`, a call is heard by the one picked as it starts: **Hears
+  with: ☁️ Soniox / 🖥 tinyasr** on the page's start screen, or in the Android app's
+  settings; the one used last otherwise. `LIVE_STT=tinyasr` (or `soniox`) in `.env`
+  keeps every call to that one, with no choice shown. [tinyasr](https://github.com/dkaraush/tinyasr) runs
   in its own process per call (`live/tinyasr`, Rust, GPL-3.0; ~45% of one core),
   English and Farsi, one language a sentence (tinylid picks it, and a sentence in
   the other is decoded again in it). It doesn't tell people apart: every voice is

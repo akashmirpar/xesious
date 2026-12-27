@@ -1,7 +1,7 @@
 // Hearing with tinyasr (live/tinyasr.ts) instead of Soniox: its words in Soniox's shape,
-// and, end to end, the real server with LIVE_STT=tinyasr and a stand-in helper the
-// test drives (the real one needs the models, see live/tinyasr/setup.sh), switched to
-// Soniox and back from the page.
+// and, end to end, the real server with a stand-in helper the test drives (the real one
+// needs the models, see live/tinyasr/setup.sh): the engine picked as a call starts, and
+// LIVE_STT keeping it to one.
 import { test, expect, beforeAll, afterAll, describe } from 'bun:test'
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, appendFileSync, mkdirSync } from 'node:fs'
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -137,8 +137,7 @@ const soniox = Bun.serve({
   websocket: { open(ws) { sonioxSock = ws }, message(_ws, m) { if (typeof m !== 'string') sonioxBytes += m.byteLength } },
 })
 type Client = { ws: WebSocket; got: any[]; wait: (pred: (m: any) => boolean, ms?: number) => Promise<any> }
-let port = 0
-async function client(): Promise<Client> {
+async function client(port: number, stt?: string): Promise<Client> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`)
   const got: any[] = []
   const waiters: { pred: (m: any) => boolean; res: (m: any) => void }[] = []
@@ -152,33 +151,40 @@ async function client(): Promise<Client> {
     waiters.push({ pred, res }); setTimeout(() => rej(new Error(`timed out; got ${JSON.stringify(got.map(m => m.type))}`)), t)
   })
   await new Promise(r => (ws.onopen = r))
-  ws.send(JSON.stringify({ type: 'auth', uuid: UUID, device: DEV }))
+  ws.send(JSON.stringify({ type: 'auth', uuid: UUID, device: DEV, ...(stt ? { stt } : {}) }))
   return { ws, got, wait }
 }
 const prompts = () => existsSync(PROMPTS) ? readFileSync(PROMPTS, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []
+const prefs = () => JSON.parse(readFileSync(join(TMP, 'live-prefs.json'), 'utf8'))[`link:${UUID}`]
 
-let server: ChildProcess
-beforeAll(async () => {
-  writeFileSync(LINKS, JSON.stringify({ [UUID]: { key: 'chat:topic', cwd: TMP, created: new Date().toISOString(), permission: ['--permission-mode', 'auto'] } }))
-  server = spawn(process.execPath, ['run', join(import.meta.dir, '..', 'live', 'server.ts')], {
+const servers: ChildProcess[] = []
+async function startServer(env: Record<string, string>): Promise<number> {
+  const server = spawn(process.execPath, ['run', join(import.meta.dir, '..', 'live', 'server.ts')], {
     env: { ...process.env, LIVE_PORT: '0', LIVE_TTS: 'off', LIVE_LINKS_FILE: LINKS, LIVE_CALLS_DIR: CALLS, CLAUDE_BIN: STUB, LIVE_QUIET_MS: '150', LIVE_MAX_WAIT_MS: '1500',
-      SONIOX_API_KEY: 'test-key', LIVE_SONIOX_URL: `ws://127.0.0.1:${soniox.port}`, LIVE_STT: 'tinyasr', LIVE_TINYASR_BIN: FAKE, LIVE_TINYASR_MODELS: MODELS,
-      FAKE_LOG: LOG, FAKE_CTL: CTL, OPENROUTER_API_KEY: '', LIVE_KWS_DIR: join(TMP, 'no-kws') },
+      SONIOX_API_KEY: 'test-key', LIVE_SONIOX_URL: `ws://127.0.0.1:${soniox.port}`, LIVE_TINYASR_BIN: FAKE, LIVE_TINYASR_MODELS: MODELS,
+      FAKE_LOG: LOG, FAKE_CTL: CTL, OPENROUTER_API_KEY: '', LIVE_KWS_DIR: join(TMP, 'no-kws'), ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  port = await new Promise<number>((res, rej) => {
+  servers.push(server)
+  return new Promise<number>((res, rej) => {
     let buf = ''
     server.stdout!.on('data', d => { buf += d; const m = buf.match(/127\.0\.0\.1:(\d+)/); if (m) res(Number(m[1])) })
     setTimeout(() => rej(new Error(`server did not start: ${buf}`)), 10000)
   })
+}
+let port = 0
+beforeAll(async () => {
+  writeFileSync(LINKS, JSON.stringify({ [UUID]: { key: 'chat:topic', cwd: TMP, created: new Date().toISOString(), permission: ['--permission-mode', 'auto'] } }))
+  port = await startServer({})
 })
-afterAll(() => { server?.kill('SIGKILL'); soniox.stop(true) })
+afterAll(() => { for (const s of servers) s.kill('SIGKILL'); soniox.stop(true) })
 
-describe('a call heard with tinyasr (LIVE_STT=tinyasr)', () => {
+describe('LIVE_STT not set: the engine is picked as the call starts', () => {
   let A: Client
-  test('the page is told tinyasr hears it, and that Soniox could', async () => {
-    A = await client()
+  test('the page asks for tinyasr as it connects: tinyasr hears it, and both are offered', async () => {
+    A = await client(port, 'tinyasr')
     expect(await A.wait(m => m.type === 'ready')).toMatchObject({ stt: 'tinyasr', engines: ['soniox', 'tinyasr'] })
+    expect(prefs().stt).toBe('tinyasr')
   })
 
   test('the mic goes to the helper, not to Soniox; it is told the wake words and languages', async () => {
@@ -204,26 +210,54 @@ describe('a call heard with tinyasr (LIVE_STT=tinyasr)', () => {
     expect(prompts()[0].prompt).toBe('What time is it?')
   })
 
-  test('switched to Soniox from the page: kept for the next call, and the audio goes there', async () => {
+  test('once the call has started it stays with what it started with', async () => {
     A.ws.send(JSON.stringify({ type: 'engine', name: 'soniox' }))
-    expect(await A.wait(m => m.type === 'engine')).toEqual({ type: 'engine', name: 'soniox', engines: ['soniox', 'tinyasr'] })
-    expect(await until(() => frames(LOG).some(f => f.end))).toBe(true)   // the helper was let go
+    expect(await A.wait(m => m.type === 'engine')).toMatchObject({ name: 'tinyasr', error: 'it is picked when a call starts' })
     A.ws.send(new Uint8Array(640))
-    expect(await until(() => sonioxBytes === 640)).toBe(true)
-    expect(JSON.parse(readFileSync(join(TMP, 'live-prefs.json'), 'utf8'))[`link:${UUID}`].stt).toBe('soniox')
-    A.ws.close(); await until(() => !sonioxSock || sonioxSock.readyState !== 1)
-    const B = await client()
-    expect(await B.wait(m => m.type === 'ready')).toMatchObject({ stt: 'soniox' })
-    // one not set up is refused, and nothing changes
-    B.got.length = 0
+    expect(await until(() => frames(LOG).filter(x => x.k === 'A').reduce((n, x) => n + x.n, 0) === 3840)).toBe(true)
+    expect(sonioxBytes).toBe(0)
+    expect(prefs().stt).toBe('tinyasr')
+    A.ws.close()
+    expect(await until(() => frames(LOG).some(f => f.end))).toBe(true)   // the helper is let go with the call
+  })
+
+  test('the next call starts with the one used last; picked again on its start screen, before any audio, it is Soniox', async () => {
+    const B = await client(port)
+    expect(await B.wait(m => m.type === 'ready')).toMatchObject({ stt: 'tinyasr' })
     B.ws.send(JSON.stringify({ type: 'engine', name: 'whisper' }))
-    expect(await B.wait(m => m.type === 'engine')).toMatchObject({ name: 'soniox', error: 'whisper is not set up on this server' })
-    // and back
-    B.ws.send(JSON.stringify({ type: 'engine', name: 'tinyasr' }))
-    expect(await B.wait(m => m.type === 'engine' && !m.error)).toMatchObject({ name: 'tinyasr' })
-    const before = frames(LOG).filter(f => f.args).length
+    expect(await B.wait(m => m.type === 'engine')).toMatchObject({ name: 'tinyasr', error: 'whisper is not set up on this server' })
+    B.got.length = 0
+    B.ws.send(JSON.stringify({ type: 'engine', name: 'soniox' }))
+    expect(await B.wait(m => m.type === 'engine')).toEqual({ type: 'engine', name: 'soniox', engines: ['soniox', 'tinyasr'] })
+    const helpers = frames(LOG).filter(f => f.args).length
     B.ws.send(new Uint8Array(640))
-    expect(await until(() => frames(LOG).filter(f => f.args).length === before + 1)).toBe(true)
-    B.ws.close()
+    expect(await until(() => sonioxBytes === 640)).toBe(true)
+    expect(frames(LOG).filter(f => f.args).length).toBe(helpers)   // no helper for this call
+    expect(prefs().stt).toBe('soniox')
+    B.ws.close(); await until(() => !sonioxSock || sonioxSock.readyState !== 1)
+  })
+})
+
+describe('LIVE_STT=tinyasr: only tinyasr', () => {
+  test('it hears every call, whatever the page asks for; Soniox is not offered', async () => {
+    const p = await startServer({ LIVE_STT: 'tinyasr' })
+    const C = await client(p, 'soniox')
+    expect(await C.wait(m => m.type === 'ready')).toMatchObject({ stt: 'tinyasr', engines: ['tinyasr'] })
+    C.ws.send(JSON.stringify({ type: 'engine', name: 'soniox' }))
+    expect(await C.wait(m => m.type === 'engine')).toMatchObject({ name: 'tinyasr', error: 'soniox is not set up on this server' })
+    const before = sonioxBytes
+    C.ws.send(new Uint8Array(640))
+    await Bun.sleep(300)
+    expect(sonioxBytes).toBe(before)
+    C.ws.close()
+  })
+})
+
+describe('LIVE_STT=soniox: only Soniox', () => {
+  test('tinyasr is not offered even when it is set up', async () => {
+    const p = await startServer({ LIVE_STT: 'soniox' })
+    const C = await client(p, 'tinyasr')
+    expect(await C.wait(m => m.type === 'ready')).toMatchObject({ stt: 'soniox', engines: ['soniox'] })
+    C.ws.close()
   })
 })

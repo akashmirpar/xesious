@@ -40,6 +40,15 @@ class Prefs(context: Context) {
         set(v) = p.edit().putBoolean("appMic", v).apply()
 
     /**
+     * What hears the call: "soniox" (the cloud; tells voices apart), "tinyasr" (on the
+     * server; every voice is you), or "" for the one used last. Sent to the page as the
+     * call starts; the server ignores one it doesn't offer (LIVE_STT on the server).
+     */
+    var stt: String
+        get() = p.getString("stt", "") ?: ""
+        set(v) = p.edit().putString("stt", v).apply()
+
+    /**
      * For a music app that goes on playing when asked to make room: press its pause key
      * as well. Off unless needed, since a key reaches whichever player was used last.
      */

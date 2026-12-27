@@ -150,21 +150,22 @@ const TINYASR = {
   // 0.3–2 s after the server ends the piece.
   args: (process.env.LIVE_TINYASR_ARGS ?? '--threads 2 --beam 1 --low-cpu').split(/\s+/).filter(Boolean),
 }
-// Which hears the call: LIVE_STT (soniox or tinyasr) for everyone, unless the person
-// picked the other on the page ("How the call listens"), kept across calls. The first
-// one there is when it isn't set or isn't there; the browser's own when neither is.
+// Which hears the call. LIVE_STT=soniox or LIVE_STT=tinyasr: only that one, for every
+// call. Not set: picked when the call starts (the page's start screen, or the app's
+// settings), else the one this person used last; the browser's own when neither is there.
 type Engine = 'soniox' | 'tinyasr'
-const STT_DEFAULT = process.env.LIVE_STT || ''
+const STT_ONLY = process.env.LIVE_STT || ''
 function engines(): Engine[] {
   const e: Engine[] = []
   if (SONIOX_KEY) e.push('soniox')
   if (existsSync(TINYASR.bin) && existsSync(TINYASR.models)) e.push('tinyasr')
-  return e
+  const only = e.filter(x => x === STT_ONLY)
+  return only.length ? only : e
 }
-function engineFor(who: string): Engine | undefined {
+function engineFor(who: string, asked?: unknown): Engine | undefined {
   const have = engines(), p = loadPrefs()
-  const mine = Object.hasOwn(p, who) ? p[who]?.stt : undefined
-  return have.find(e => e === mine) ?? have.find(e => e === STT_DEFAULT) ?? have[0]
+  const last = Object.hasOwn(p, who) ? p[who]?.stt : undefined
+  return have.find(e => e === asked) ?? have.find(e => e === last) ?? have[0]
 }
 const END_SILENCE_MS = Number(process.env.LIVE_END_SILENCE_MS ?? 1300)
 // A page that has sent nothing for this long is gone, whatever the connection says:
@@ -1215,7 +1216,8 @@ function onMessage(ws: WS, raw: string | Buffer) {
         ws.data.call = new CallState()
         ws.data.vad = new Vad()
         ws.data.me = link.user?.id
-        const engine = ws.data.engine = engineFor(prefsKey(ws))
+        const engine = ws.data.engine = engineFor(prefsKey(ws), msg.stt)
+        if (engine && msg.stt === engine) savePref(prefsKey(ws), { stt: engine })
         ws.data.rec = new CallRecorder(CALLS_DIR, msg.uuid, {
           topic: link.key, cwd: link.cwd, model: link.model || DEFAULT_MODEL, permission: ws.data.permission, stt: engine ?? 'browser',
           ...(engine === 'tinyasr' ? { tinyasr: { languages: TINYASR.languages, args: TINYASR.args, end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS } } : {}),
@@ -1304,17 +1306,17 @@ function onMessage(ws: WS, raw: string | Buffer) {
           out(ws, { type: 'wake', words: w, ...(ws.data.engine ? { kws: kwsFor(w) ?? null } : {}) })
           return
         }
-        // Which hears the call, Soniox or tinyasr: this person's, kept. Changed now, mid-call:
-        // the words of the piece still open are lost, and the first voice is "you" again.
+        // Which hears the call, Soniox or tinyasr: picked as the call starts (the page's start
+        // screen, or the app's settings), before any audio; it stays for the whole call.
         case 'engine': {
-          const have = engines(), e = have.find(x => x === msg.name)
-          if (!e || !ws.data.engine) { out(ws, { type: 'engine', name: ws.data.engine ?? 'browser', engines: have, error: `${String(msg.name).slice(0, 20)} is not set up on this server` }); return }
+          const have = engines(), e = have.find(x => x === msg.name), name = ws.data.engine ?? 'browser'
+          if (!e || !ws.data.engine) { out(ws, { type: 'engine', name, engines: have, error: `${String(msg.name).slice(0, 20)} is not set up on this server` }); return }
+          if (e !== ws.data.engine && ws.data.audioIn) { out(ws, { type: 'engine', name, engines: have, error: 'it is picked when a call starts' }); return }
           savePref(prefsKey(ws), { stt: e })
           if (e !== ws.data.engine) {
-            rec.trace('page', `hearing now with ${e}, was ${ws.data.engine}`)
+            rec.trace('page', `hears with ${e}, picked as the call starts`)
             ws.data.stt?.close(); ws.data.stt = undefined
             ws.data.engine = e
-            if (call.main !== null) { call.reset(); out(ws, { type: 'main', speaker: null }) }
             startHearing(ws)
           }
           out(ws, { type: 'engine', name: e, engines: have })
@@ -1469,4 +1471,4 @@ process.on('unhandledRejection', e => console.error(`[live] unhandled: ${e insta
 
 if (TTS && /^paradee$/i.test(ENGLISH_VOICE)) paradeeWorker = new VoiceWorker('paradee', [PARADEE_PY, join(HERE, 'paradee_worker.py')], voiceEnv())
 if (TTS && /^kokoro$/i.test(ENGLISH_VOICE)) kokoroWorker = new VoiceWorker('kokoro', ['python3', join(HERE, 'worker.py')], voiceEnv())
-console.log(`[live] voice server on http://127.0.0.1:${server.port}  links=${LINKS_FILE}  hearing=${engines().map(e => e === 'soniox' ? `soniox ${SONIOX.model}` : 'tinyasr').join(' or ') || 'browser'}${STT_DEFAULT ? ` (default ${STT_DEFAULT})` : ''}  fast=${FAST_ON ? FAST.models[0] : 'off'}`)
+console.log(`[live] voice server on http://127.0.0.1:${server.port}  links=${LINKS_FILE}  hearing=${engines().map(e => e === 'soniox' ? `soniox ${SONIOX.model}` : 'tinyasr').join(' or ') || 'browser'}${STT_ONLY ? ` (LIVE_STT=${STT_ONLY})` : ''}  fast=${FAST_ON ? FAST.models[0] : 'off'}`)
