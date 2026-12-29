@@ -6455,7 +6455,9 @@ function blockText(content: any): string {
   return parts.join('\n').trim()
 }
 
-interface SessionInfo { id: string; file: string; mtimeMs: number; title: string; turns: number }
+interface SessionInfo { id: string; file: string; mtimeMs: number; title: string; turns: number; bytes: number
+  // false: a long transcript, of which only the head was read (see transcriptForListing); turns is then not its count
+  whole: boolean }
 
 // ---------------------------------------------------------------------------
 // The /sessions picker
@@ -6489,7 +6491,7 @@ function newListing(dir: string, list: SessionInfo[]): string {
   listings.set(token, {
     dir,
     ids: list.map(s => s.id),
-    labels: list.map(s => `${s.id.slice(0, 8)} · ${s.turns} turns · ${ago(s.mtimeMs)}`),
+    labels: list.map(s => `${s.id.slice(0, 8)} · ${sessionLength(s)} · ${ago(s.mtimeMs)}`),
     // What the session was ABOUT: its transcript summary, or failing that the first
     // thing you said in it. An id, a turn count and an age identify a session to the
     // filesystem and to nobody else — you cannot recognise your own conversation
@@ -6560,6 +6562,37 @@ function bindPastSession(key: string, id: string, ctx: Context, threadId: number
     : `↩️ Bound this topic to session ${id.slice(0, 8)} — message to continue it.`
 }
 
+// The ids of the sessions stored for a directory, from the file names alone: no
+// transcript is opened. /resume <prefix> used listSessions for this, which reads every
+// transcript in the folder whole. On 2026-12-29 one folder held 108 of them, 11 GB, on
+// a host with 6 GB of memory: the bridge stopped answering and the machine went down.
+function sessionIdsIn(dir: string): string[] {
+  const pd = projectDir(dir)
+  if (!existsSync(pd)) return []
+  return readdirSync(pd).filter(f => {
+    if (!f.endsWith('.jsonl')) return false
+    try { return statSync(join(pd, f)).isFile() } catch { return false }
+  }).map(f => f.slice(0, -'.jsonl'.length))
+}
+
+// How much of a transcript a listing reads. One up to LIST_WHOLE_BYTES is read whole and
+// its turns are counted. A longer one gives only its first LIST_HEAD_BYTES: that holds
+// what names it (its summary line, or the first thing the person said), and it is listed
+// by its size, its turns not counted. Every transcript used to be read whole, however
+// long, with the bot answering nobody until the last one was parsed.
+const LIST_WHOLE_BYTES = 4 * 1024 * 1024, LIST_HEAD_BYTES = 1024 * 1024
+function transcriptForListing(file: string, size: number): { text: string; whole: boolean } {
+  if (size <= LIST_WHOLE_BYTES) return { text: readFileSync(file, 'utf8'), whole: true }
+  const fd = openSync(file, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(LIST_HEAD_BYTES)
+    const text = buf.toString('utf8', 0, readSync(fd, buf, 0, LIST_HEAD_BYTES, 0))
+    return { text: text.slice(0, text.lastIndexOf('\n') + 1), whole: false }   // not the line the cut falls in
+  } finally { closeSync(fd) }
+}
+// How long a session is, for a listing: its turns, or its size when they were not counted.
+const sessionLength = (s: SessionInfo) => s.whole ? `${s.turns} turns` : `${Math.max(1, Math.round(s.bytes / 1048576))} MB`
+
 // List the sessions stored for a directory, newest first.
 function listSessions(dir: string): SessionInfo[] {
   const pd = projectDir(dir)
@@ -6571,7 +6604,8 @@ function listSessions(dir: string): SessionInfo[] {
     try {
       const st = statSync(file); if (!st.isFile()) continue
       let title = '', firstUser = '', turns = 0
-      for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const { text, whole } = transcriptForListing(file, st.size)
+      for (const line of text.split('\n')) {
         if (!line.trim()) continue
         let o: any; try { o = JSON.parse(line) } catch { continue }
         if (o.type === 'summary' && o.summary && !title) title = String(o.summary)
@@ -6591,7 +6625,7 @@ function listSessions(dir: string): SessionInfo[] {
         // 200, not 80: the picker's MESSAGE has room for a real sentence and that is
         // what makes a session recognisable. The button truncates separately, since
         // it has one line to work with.
-        title: (title || firstUser || '(untitled)').replace(/\s+/g, ' ').slice(0, 200), turns,
+        title: (title || firstUser || '(untitled)').replace(/\s+/g, ' ').slice(0, 200), turns, bytes: st.size, whole,
       })
     } catch {}
   }
@@ -7721,14 +7755,14 @@ bot.on('message', async ctx => {
       // you end up continuing the wrong conversation without noticing.
       let id = arg
       if (!existsSync(join(projectDir(e.cwd), `${arg}.jsonl`))) {
-        const hits = listSessions(e.cwd).filter(s => s.id.startsWith(arg))
+        const hits = sessionIdsIn(e.cwd).filter(s => s.startsWith(arg))
         if (hits.length === 0) {
           await send(ctx, threadId, `No session ${arg} found for this topic's directory:\n${e.cwd}\n\nRun /sessions to pick one.`); return
         }
         if (hits.length > 1) {
-          await send(ctx, threadId, `${arg} matches ${hits.length} sessions here:\n${hits.map(h => `  ${h.id}`).join('\n')}\n\nGive more characters, or run /sessions to pick one.`); return
+          await send(ctx, threadId, `${arg} matches ${hits.length} sessions here:\n${hits.map(h => `  ${h}`).join('\n')}\n\nGive more characters, or run /sessions to pick one.`); return
         }
-        id = hits[0].id
+        id = hits[0]
       }
       await send(ctx, threadId, bindPastSession(key, id, ctx, threadId))
     } else if (e.prevSessionId) {
@@ -8038,7 +8072,7 @@ bot.on('message', async ctx => {
         sessions[tkey] = { cwd: dir, sessionId: s.id, updated: new Date().toISOString() }
         names[tkey] = name
         saveState()
-        await send(ctx, tid, `📂 Bound to session ${s.id.slice(0, 8)} · ${dir}\n${s.turns} turns total — last ${Math.min(IMPORT_BACKFILL, s.turns)} below. Message here to continue it.`, true)
+        await send(ctx, tid, `📂 Bound to session ${s.id.slice(0, 8)} · ${dir}\n${s.whole ? `${s.turns} turns total — last ${Math.min(IMPORT_BACKFILL, s.turns)} below` : `A long session (${sessionLength(s)}) — its last turns below`}. Message here to continue it.`, true)
         for (const t of renderTurns(s.file, IMPORT_BACKFILL)) { await send(ctx, tid, t, true); await sleep(350) }
         ok++
         await sleep(500)
@@ -11925,6 +11959,7 @@ export const _clearAdminCache = () => adminCache.clear()
 export const _jobs = () => [...jobs.values()].map(j => ({ id: j.id, key: j.key }))
 export const _ensureCommands = ensureCommands
 export const _projectDir = projectDir
+export const _sessionIdsIn = sessionIdsIn
 export const _privateLinks = () => privateLinks
 export const _privateAsks = privateAsks
 // Trusted members and their DMs, from a test: the env is read once at import.

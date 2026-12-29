@@ -10,7 +10,7 @@
  * We then assert on exactly what the user would have seen. Run with `bun test`.
  */
 import { test, expect, describe, beforeAll, afterAll, afterEach } from 'bun:test'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, appendFileSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, appendFileSync, statSync, truncateSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, relative, dirname } from 'node:path'
@@ -2119,6 +2119,42 @@ describe('/sessions is a picker, and /resume accepts what it prints', () => {
     const cs = await incoming(1310, '/resume zzzzzzzz')
     expect(finalReply(cs)).toMatch(/\/sessions/)
   }, 15000)
+
+  test('a long transcript is listed from its head alone, by its size; ids come from the file names', async () => {
+    // 2026-12-29: `/resume <prefix>` read every transcript in the topic's folder whole to
+    // match the prefix: 108 of them, 11 GB, on a host with 6 GB of memory. The bridge
+    // stopped answering, and the machine went down a few minutes later.
+    const pdir = bridge._projectDir(cwd)
+    const id = 'cccccccc-3333-4333-8333-333333333333'
+    const file = join(pdir, `${id}.jsonl`)
+    const size = 600 * 1024 * 1024
+    writeFileSync(file, [
+      JSON.stringify({ type: 'user', sessionId: id, message: { role: 'user', content: 'the long one' } }),
+      JSON.stringify({ type: 'assistant', sessionId: id, message: { role: 'assistant', content: [{ type: 'text', text: 'an answer' }] } }),
+    ].join('\n') + '\n')
+    truncateSync(file, size)   // 600 MB with none of it on disk: a hole after the two lines
+    mkdirSync(join(pdir, 'dddddddd-4444-4444-8444-444444444444.jsonl'))   // not a transcript: a folder
+    try {
+      const t0 = performance.now()
+      const all = bridge._listSessions(cwd)
+      expect(performance.now() - t0).toBeLessThan(3000)   // read whole, it is 600 MB decoded and split into lines
+      expect(all.find((x: any) => x.id === id)).toMatchObject({ title: 'the long one', whole: false, bytes: size })
+      const short = all.find((x: any) => x.id === IDS[0])
+      expect(short.whole).toBe(true)                      // a short one is still read whole, its turns counted
+      expect(short.turns).toBeGreaterThanOrEqual(1)
+      const cs = await incoming(1310, '/sessions')
+      const picker = sends(cs).find(c => c.payload?.reply_markup?.inline_keyboard?.length)
+      expect(JSON.stringify(picker!.payload)).toContain('cccccccc · 600 MB')
+      // what `/resume <prefix>` matches against: the names, with no transcript opened
+      const ids = bridge._sessionIdsIn(cwd)
+      expect(ids).toContain(id)
+      expect(ids).toContain(IDS[0])
+      expect(ids.some((x: string) => x.startsWith('dddddddd'))).toBe(false)
+    } finally {
+      rmSync(file, { force: true })
+      rmSync(join(pdir, 'dddddddd-4444-4444-8444-444444444444.jsonl'), { recursive: true, force: true })
+    }
+  }, 20000)
 })
 
 // ---------------------------------------------------------------------------
