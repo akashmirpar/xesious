@@ -56,6 +56,42 @@ own_pids() {
   return 0
 }
 
+# is_bridge_pid <pid> — is this process running bridge.ts?
+# A deployment's folder holds more than one bun of ours: the live server
+# (`bun run live/server.ts`) and, during a run, the task tools' server
+# (`bun …/tasks/mcp.ts`) have the bridge's owner and its cwd. own_pids cannot tell
+# them apart, and start.sh took the live server for the bridge: it said "Already
+# running" and started nothing, with no bridge up (2026-12-29, ten minutes down).
+# The proof is positive, like the others here: an argument that IS bridge.ts, by
+# name or by path. A command line that cannot be read is not the bridge.
+is_bridge_pid() {
+  local pid="${1:-}" a
+  [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] || return 1
+  while IFS= read -r -d '' a; do
+    case "$a" in bridge.ts|*/bridge.ts) return 0 ;; esac
+  done < "/proc/$pid/cmdline"
+  return 1
+}
+
+# bridge_pids <dir> — pids of MY bridge in <dir>: own_pids bun, narrowed to bridge.ts.
+bridge_pids() {
+  local dir="${1:-}" p
+  for p in $(own_pids bun "$dir"); do
+    is_bridge_pid "$p" && printf '%s\n' "$p"
+  done
+  return 0
+}
+
+# stop_bridges <dir> [signal] — stop_own for the bridge alone: the live server and a
+# run's tools in the same folder are not signalled.
+stop_bridges() {
+  local dir="${1:-}" sig="${2:-TERM}" p n=0
+  for p in $(bridge_pids "$dir"); do
+    kill "-$sig" "$p" 2>/dev/null && { echo "[stop] signalled $sig -> bridge pid $p ($dir)"; n=$((n + 1)); }
+  done
+  [ "$n" -gt 0 ]
+}
+
 # busy <dir> — is one of MY bridges in <dir> mid-run?
 # "Mid-run" = its bun has a `claude` child. Matching the command line instead
 # (e.g. 'claude.*--output-format stream-json') also matches the IDE extension's

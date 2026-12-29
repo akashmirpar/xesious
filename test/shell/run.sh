@@ -68,6 +68,13 @@ spawn_in() {  # <dir> <name>; sets REPLY to the pid of a bare process (no childr
   ( cd "$1" && exec "$BIN/$2" 300 ) >/dev/null 2>&1 &
   REPLY=$!; SPAWNED+=("$REPLY"); disown "$REPLY" 2>/dev/null
 }
+spawn_bun_as() {  # <dir> <args…>; sets REPLY to a `bun` whose command line ends with those arguments
+  # After -c 'script', bash takes the rest as $0 $1…: they are in /proc/<pid>/cmdline
+  # as given, which is all the bridge selectors read.
+  local d="$1"; shift
+  ( cd "$d" && exec "$BIN_BUSY/bun" -c 'sleep 300 & wait' "$@" ) >/dev/null 2>&1 &
+  REPLY=$!; SPAWNED+=("$REPLY"); disown "$REPLY" 2>/dev/null
+}
 spawn_busy_bun() {  # <dir>; sets REPLY to a `bun` that HAS a `claude` child
   # `& wait` forces a real child: bash would otherwise exec the last command in
   # -c directly, replacing itself, and there would be no child to find.
@@ -171,6 +178,71 @@ if [ -n "$FOREIGN" ]; then
   # happened — which is a bad way to find out your safety test is lying.
   if [ -d "/proc/$FOREIGN" ]; then ok "the foreign bun is still alive"
   else no "THE FOREIGN BUN WAS KILLED — this is the bug"; fi
+fi
+
+echo
+echo "== bridge_pids: the bridge alone, among the buns of one folder =="
+# The live server and a run's tools are buns of ours in the deployment's folder too.
+# start.sh counted them as the bridge: "Already running", and it started nothing
+# (2026-12-29: the bot stayed down until someone started it by hand).
+spawn_bun_as "$DIR_A" run bridge.ts;           BRIDGE=$REPLY
+spawn_bun_as "$DIR_A" "$DIR_A/bridge.ts";      BRIDGE_BY_PATH=$REPLY
+spawn_bun_as "$DIR_A" run live/server.ts;      LIVE=$REPLY
+spawn_bun_as "$DIR_A" "$DIR_A/tasks/mcp.ts";   TOOLS=$REPLY
+spawn_bun_as "$DIR_A" run notbridge.ts;        DECOY=$REPLY
+spawn_bun_as "$DIR_B" run bridge.ts;           ELSEWHERE=$REPLY
+sleep 0.3
+GOT=$(bridge_pids "$DIR_A" | tr '\n' ' ')
+has   "the bridge is selected"                              "$GOT" "$BRIDGE"
+has   "so is one started by its path"                       "$GOT" "$BRIDGE_BY_PATH"
+hasnt "the live server is not the bridge"                   "$GOT" "$LIVE"
+hasnt "a run's tools server is not the bridge"              "$GOT" "$TOOLS"
+hasnt "a file whose name only ends in bridge.ts is not"     "$GOT" "$DECOY"
+hasnt "a bridge in another folder is not ours"              "$GOT" "$ELSEWHERE"
+has   "own_pids does list the live server (what start.sh went by)" "$(own_pids bun "$DIR_A" | tr '\n' ' ')" "$LIVE"
+is    "empty dir selects nothing"                           "$(bridge_pids '' | wc -l)" "0"
+not_  "an empty pid is not a bridge"                        is_bridge_pid ''
+not_  "a pid that is gone is not a bridge"                  is_bridge_pid 99999999
+
+echo
+echo "== stop_bridges: the bridge is signalled, the live server and the tools are not =="
+OUT=$(stop_bridges "$DIR_A" TERM 2>&1)
+sleep 0.4
+case "$OUT" in *"signalled TERM -> bridge pid $BRIDGE"*) ok "signalled the bridge, and said so" ;;
+                *) no "did not signal the bridge — output: $OUT" ;; esac
+if kill -0 "$BRIDGE" 2>/dev/null; then no "the bridge should be gone"; else ok "the bridge is gone"; fi
+if kill -0 "$LIVE" 2>/dev/null; then ok "the live server is still running"; else no "the live server was stopped"; fi
+if kill -0 "$TOOLS" 2>/dev/null; then ok "the run's tools server is still running"; else no "the tools server was stopped"; fi
+if kill -0 "$ELSEWHERE" 2>/dev/null; then ok "the bridge in another folder is still running"; else no "another folder's bridge was stopped"; fi
+not_ "with no bridge left it reports nothing signalled" stop_bridges "$DIR_A" TERM
+kill -9 "$LIVE" "$TOOLS" "$DECOY" "$ELSEWHERE" "$BRIDGE_BY_PATH" 2>/dev/null
+
+echo
+echo "== start.sh: a live server in the folder is not the bridge 'Already running' =="
+if command -v tmux >/dev/null 2>&1; then
+  DEP="$TMP/dep"; mkdir -p "$DEP/live"
+  cp start.sh lib.sh respawn.sh "$DEP/"; : > "$DEP/.env"
+  spawn_bun_as "$DEP" run live/server.ts; DEP_LIVE=$REPLY
+  sleep 0.3
+  # The session's own `bun` is the sleep copy, which rejects "run" and exits: respawn.sh
+  # then waits out its back-off, so the session stays up with no bridge in it.
+  START_SESS="xesious-shelltest-start-$$"; TMUX_SESSIONS+=("$START_SESS")
+  OUT=$(cd "$DEP" && PATH="$BIN:$PATH" CLAUDE_TG_SESSION="$START_SESS" bash ./start.sh 2>&1)
+  case "$OUT" in *"Already running"*) no "start.sh took the live server for the bridge — output: $OUT" ;;
+                  *) ok "with only the live server up, it does not say 'Already running'" ;; esac
+  case "$OUT" in *"Started in tmux session '$START_SESS'"*) ok "it starts the bridge's session" ;;
+                  *) no "it did not start the session — output: $OUT" ;; esac
+  yes_ "the session exists" tmux has-session -t "$START_SESS"
+  if kill -0 "$DEP_LIVE" 2>/dev/null; then ok "the live server was not stopped on the way"; else no "starting the bridge stopped the live server"; fi
+  spawn_bun_as "$DEP" run bridge.ts; DEP_BRIDGE=$REPLY
+  sleep 0.3
+  OUT=$(cd "$DEP" && PATH="$BIN:$PATH" CLAUDE_TG_SESSION="$START_SESS" bash ./start.sh 2>&1)
+  case "$OUT" in *"Already running in $DEP (pid $DEP_BRIDGE)."*) ok "with a bridge up it says so, naming the bridge's pid alone" ;;
+                  *) no "wrong 'Already running' line — output: $OUT" ;; esac
+  kill -9 "$DEP_LIVE" "$DEP_BRIDGE" 2>/dev/null
+  tmux kill-session -t "$START_SESS" 2>/dev/null
+else
+  echo "  (tmux not installed — skipping the start.sh cases)"
 fi
 
 echo
