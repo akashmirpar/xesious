@@ -599,6 +599,12 @@ this is for holding a conversation.
   you. `LIVE_TINYASR_LANGUAGES=en` keeps it to one language, so it never guesses
   which was spoken (`LIVE_LANGUAGES` otherwise). `LIVE_TINYASR_ARGS` (default `--threads 2 --beam 1 --low-cpu`) trades speed
   for accuracy.
+- **Or heard on the phone itself**, in the Android app (`android/`), which has the same
+  tinyasr built in: the mic's audio stays on the phone, and only the words come to the
+  server (`live/phoneasr.ts`), so such a call has a trace but no recording. It is the
+  app's own choice ("Hears with" in its settings), taken unless `LIVE_STT=soniox`. One
+  language for now: the first of `LIVE_TINYASR_LANGUAGES`. If it fails on the phone the
+  page says so, and no other engine takes over by itself.
 - **Two modes, picked with the start buttons** (the last one used is marked) and
   switched any time with the chip in the header:
   - **🎙 Interactive:** it answers everything you say; other voices are shown and go

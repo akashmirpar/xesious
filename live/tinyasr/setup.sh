@@ -8,6 +8,7 @@
 #
 # Needs Rust (https://rustup.rs) and git, and about 500 MB free while it builds (the
 # source and its build, ~80 MB, are kept in ~/.xesious-tinyasr for the next update).
+# The Android app has the same hearing built in: android/asr-setup.sh, after this.
 # tinyasr is GPL-3.0-or-later (github.com/dkaraush/tinyasr), and so is this helper; it
 # runs as its own process, the server only talks to it over a pipe.
 set -euo pipefail

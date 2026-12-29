@@ -1,12 +1,11 @@
 # xesious live for Android
 
 A small app that keeps a `/live` call going with the phone locked or another app in
-front, listens for "Hey Lucy" on the phone itself, and pauses your music while you ask
-and while the answer plays.
+front, listens for "Hey Lucy" on the phone itself, hears what you say on the phone too
+(only the words go to the server), and pauses your music while you ask and while the
+answer plays.
 
-**Status: builds (Gradle 8.9, no compile errors or warnings, lint clean of errors); not
-yet run on a phone.** The plan it follows is in the topic it came from
-(`xesious-android-plan.md`). Only the arm64 build of the wake-word engine is included.
+Only for 64-bit ARM phones (arm64), Android 11 or later.
 
 ## How it is put together
 
@@ -28,9 +27,26 @@ wake word to it. In a browser nothing changes. Those page changes are in
 | `AudioEngine.kt` | Reads the mic: 16 kHz mono 16-bit, 100 ms pieces, the same as the page makes in a browser |
 | `WakeWord.kt` | Vosk listening only for the wake phrases, with the page's rule (sure of "hey" to 0.9) |
 | `MusicControl.kt` | Pauses other apps' music (temporary audio focus) and lets it play again; optional pause/play keys |
+| `PhoneAsr.kt` | Hears the call on the phone, with tinyasr (`../live/tinyasr/src/phone.rs`), on a thread of its own |
+| `AsrFiles.kt` | Copies its model out of the APK, once for each version |
 | `Bridge.kt` | The channel to the page, given to the call's own address only |
 | `ModelStore.kt` | Fetches the wake-word model once from the server's `/kws/` and unpacks it |
 | `Prefs.kt` | The link and the settings |
+
+## Hearing on the phone
+
+Settings → **Hears with** → "This phone" (the default when the app was built with it),
+"The server (tinyasr)", or "Soniox". It is picked as a call starts, for the whole call.
+
+On this phone, the page gives the mic's audio to `PhoneAsr` and to nothing else, and
+passes its words on to the server, which treats them as any engine's: the wake words,
+the pauses and the sending are the same. The audio is not sent, and so not recorded for
+debugging. English only for now (the first of the server's `LIVE_TINYASR_LANGUAGES`), and
+every voice is you. If it can't start, the page says why; the audio is not sent elsewhere
+instead.
+
+How fast it is on a given phone is in the call's trace, every 30 s of speech: `app:
+hearing on the phone: 30 s heard with … ms of work (…% of the time), slowest piece … ms`.
 
 ## What happens with the music
 
@@ -64,6 +80,13 @@ car or speaker). A TV or a separate speaker can't.
    add the link. Without this, share the link to the app or paste it.
 
 ## Building
+
+**The hearing first** (Linux, once, and again when `live/tinyasr` changes): run
+`../live/tinyasr/setup.sh`, then `./asr-setup.sh`. It needs Rust and an Android NDK, and
+puts the library and the English + Farsi model into `app/asr` (~32 MB more in the APK).
+Without it the app builds and works as before, and the server hears the call.
+tinyasr is GPL-3.0-or-later, so an app built with it is too: whoever you give the APK to
+may have its source, which is this repository and tinyasr's.
 
 **Android Studio:** File → Open → this `android/` folder, connect the phone, press **Run**.
 
@@ -99,6 +122,11 @@ Kotlin `compilerOptions` block (older plugins want
    Open the link **only in the app**: a link belongs to the first device that opens it.
 4. Pick Interactive or Assistant. The first time, the phone downloads the wake-word model
    (about 40 MB; use Wi-Fi). The notification shows the progress.
+
+`./gradlew testDebugUnitTest` checks `PhoneAsr`. With `ASR_TEST_LIB` (the folder of
+`libxesious_asr.so` built for the computer: `cargo build --profile phone --lib` in
+`live/tinyasr`), `ASR_TEST_MODELS`, `ASR_TEST_WAV` and `ASR_TEST_WORD` set, it hears a
+recording with the real one.
 
 ## What to test, in order
 

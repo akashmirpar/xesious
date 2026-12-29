@@ -22,13 +22,13 @@ export type TinyAsrConfig = {
 }
 
 type Word = { w: string; s: number; e: number; j?: boolean }
-type Line =
+export type Line =
   | { t: 'ready'; langs: string[]; lang: string; lid: boolean }
   | { t: 'partial'; lang: string; words: Word[] }
   | { t: 'commit'; lang: string; words: Word[]; lid?: number; redone?: boolean }
   | { t: 'fin' }
   | { t: 'heard'; s: number }
-  | { t: 'error'; msg: string }
+  | { t: 'error'; msg: string; fatal?: boolean }
 
 const MAX_QUEUED_BYTES = 16000 * 2 * 15   // 15 s of audio while it starts again
 
@@ -46,6 +46,46 @@ export function tokens(words: Word[], lang: string, final: boolean): Token[] {
   return words.map(w => ({ text: (w.j ? '' : ' ') + w.w, start_ms: Math.round(w.s * 1000), end_ms: Math.round(w.e * 1000), is_final: final, speaker: '1', language: lang }))
 }
 
+// Its lines as the messages the call is made of, whichever runs it: the helper here, or
+// the app on the phone (live/phoneasr.ts). `ready` and `error` are left to who runs it.
+export class LineReader {
+  private heardMs = 0
+  private partial: Token[] = []
+  private lagSaid = 0
+  // sentMs: how much audio it has been given. slow: said when it falls behind that.
+  constructor(private h: HearingHandlers, private sentMs: () => number, private slow: (s: string) => string) {}
+  reset(): void { this.heardMs = 0; this.partial = [] }
+  private msg(toks: Token[]): SonioxMessage { return { tokens: toks, total_audio_proc_ms: Math.max(this.heardMs, ...toks.map(t => t.end_ms ?? 0)) } }
+
+  line(l: Line): void {
+    switch (l.t) {
+      case 'heard': {
+        this.heardMs = Math.round(l.s * 1000)
+        // Falling behind the call (what it runs on is busy): said once per 10 s of lag.
+        const lag = this.sentMs() - this.heardMs
+        if (lag > 5000 && Date.now() - this.lagSaid > 10_000) { this.lagSaid = Date.now(); this.h.status(this.slow((lag / 1000).toFixed(1))) }
+        return
+      }
+      case 'partial':
+        this.partial = tokens(l.words, l.lang, false)
+        this.h.message(this.msg(this.partial))
+        return
+      case 'commit': {
+        const done = tokens(l.words, l.lang, true)
+        const end = done.length ? done[done.length - 1].end_ms! : 0
+        // What it still has open after this sentence stays on screen until its next partial.
+        this.partial = this.partial.filter(t => (t.start_ms ?? 0) >= end)
+        this.h.message(this.msg([...done, ...this.partial]))
+        return
+      }
+      case 'fin':
+        this.partial = []
+        this.h.message(this.msg([{ text: '<fin>', is_final: true }]))
+        return
+    }
+  }
+}
+
 export class TinyAsrStream implements Hearing {
   private proc: ReturnType<typeof Bun.spawn> | null = null
   private ready = false
@@ -55,12 +95,12 @@ export class TinyAsrStream implements Hearing {
   private starts = 0
   private backoff = 1000
   private sentBytes = 0
-  private heardMs = 0
-  private partial: Token[] = []
-  private lagSaid = 0
+  private reader: LineReader
   get sentMs(): number { return Math.round(this.sentBytes / 32) }
 
-  constructor(private c: TinyAsrConfig, private h: HearingHandlers) {}
+  constructor(private c: TinyAsrConfig, private h: HearingHandlers) {
+    this.reader = new LineReader(h, () => this.sentMs, s => `tinyasr is ${s} s behind the call`)
+  }
 
   setTerms(terms: string[]): void {
     this.c = { ...this.c, terms }
@@ -102,7 +142,7 @@ export class TinyAsrStream implements Hearing {
       this.h.fatal(`tinyasr could not start (${this.c.bin}): ${e instanceof Error ? e.message : e}`)
       return
     }
-    this.proc = p; this.ready = false; this.sentBytes = 0; this.heardMs = 0; this.partial = []
+    this.proc = p; this.ready = false; this.sentBytes = 0; this.reader.reset()
     if (this.c.terms?.length) this.write(frame('H', new TextEncoder().encode(this.c.terms.join('\n'))))
     let lastError = ''
     void this.read(p, line => {
@@ -143,46 +183,16 @@ export class TinyAsrStream implements Hearing {
     }
   }
 
-  private msg(toks: Token[]): SonioxMessage { return { tokens: toks, total_audio_proc_ms: Math.max(this.heardMs, ...toks.map(t => t.end_ms ?? 0)) } }
-
   private line(l: Line): void {
-    switch (l.t) {
-      case 'ready': {
-        this.ready = true; this.starts++; this.backoff = 1000
-        this.h.connected(this.starts)
-        for (const q of this.queue) {
-          if (q === 'F') this.write(frame('F'))
-          else { this.write(frame('A', q)); this.sentBytes += q.byteLength }
-        }
-        this.queue = []; this.queued = 0
-        return
+    if (l.t === 'ready') {
+      this.ready = true; this.starts++; this.backoff = 1000
+      this.h.connected(this.starts)
+      for (const q of this.queue) {
+        if (q === 'F') this.write(frame('F'))
+        else { this.write(frame('A', q)); this.sentBytes += q.byteLength }
       }
-      case 'heard': {
-        this.heardMs = Math.round(l.s * 1000)
-        // Falling behind the call (the server is busy): said once per 10 s of lag.
-        const lag = this.sentMs - this.heardMs
-        if (lag > 5000 && Date.now() - this.lagSaid > 10_000) { this.lagSaid = Date.now(); this.h.status(`tinyasr is ${(lag / 1000).toFixed(1)} s behind the call`) }
-        return
-      }
-      case 'partial':
-        this.partial = tokens(l.words, l.lang, false)
-        this.h.message(this.msg(this.partial))
-        return
-      case 'commit': {
-        const done = tokens(l.words, l.lang, true)
-        const end = done.length ? done[done.length - 1].end_ms! : 0
-        // What it still has open after this sentence stays on screen until its next partial.
-        this.partial = this.partial.filter(t => (t.start_ms ?? 0) >= end)
-        this.h.message(this.msg([...done, ...this.partial]))
-        return
-      }
-      case 'fin':
-        this.partial = []
-        this.h.message(this.msg([{ text: '<fin>', is_final: true }]))
-        return
-      case 'error':
-        this.h.status(`tinyasr: ${l.msg}`)
-        return
-    }
+      this.queue = []; this.queued = 0
+    } else if (l.t === 'error') this.h.status(`tinyasr: ${l.msg}`)
+    else this.reader.line(l)
   }
 }

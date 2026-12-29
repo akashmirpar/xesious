@@ -3,13 +3,15 @@
 // needs the models, see live/tinyasr/setup.sh): the engine picked as a call starts, and
 // LIVE_STT keeping it to one.
 import { test, expect, beforeAll, afterAll, describe } from 'bun:test'
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, appendFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, appendFileSync, mkdirSync, readdirSync } from 'node:fs'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ServerWebSocket } from 'bun'
 import { TinyAsrStream, frame, tokens } from '../live/tinyasr'
 import { TokenTracker, type SonioxMessage } from '../live/soniox'
+import { PhoneStream, parseLine } from '../live/phoneasr'
+import { requestTimings, readTrace } from '../live/latency'
 
 const TMP = mkdtempSync(join(tmpdir(), 'xesious-tinyasr-'))
 const MODELS = join(TMP, 'models')
@@ -114,6 +116,59 @@ describe('the adapter', () => {
     const s = new TinyAsrStream({ bin: join(TMP, 'nope'), models: MODELS, languages: ['en'], args: [] }, { connected: () => {}, status: () => {}, fatal: x => { fatal = x }, message: () => {} })
     s.send(new Uint8Array(320))
     expect(fatal).toContain('tinyasr could not start')
+  })
+})
+
+describe('heard on the phone (live/phoneasr.ts)', () => {
+  const stream = () => {
+    const told: any[] = [], got: SonioxMessage[] = [], said: string[] = []
+    const p = new PhoneStream({ languages: ['en'], terms: ['Lucy'] }, {
+      connected: n => { said.push(`connected ${n}`) }, status: s => { said.push(s) }, fatal: s => { said.push(`fatal ${s}`) }, message: m => { got.push(m) },
+    }, m => { told.push(m) })
+    return { p, told, got, said }
+  }
+
+  test('it is told to start, what to expect and when a piece ends; audio is not sent on', () => {
+    const { p, told } = stream()
+    p.start(); p.send(); p.finalize(); p.setTerms(['Lucie']); p.close(); p.finalize(); p.close()
+    expect(told).toEqual([{ op: 'start', languages: ['en'], terms: ['Lucy'] }, { op: 'end' }, { op: 'terms', terms: ['Lucie'] }, { op: 'stop' }])
+  })
+
+  test('its lines are the helper\'s: the same words and pieces', () => {
+    const { p, got, said } = stream()
+    p.lines('{"t":"ready","langs":["en"],"lang":"en","lid":false}\n')
+    p.lines('{"t":"partial","lang":"en","words":[{"w":"Hey","s":0.1,"e":0.3,"j":false}]}\n{"t":"heard","s":1.00}\n')
+    p.lines('{"t":"commit","lang":"en","words":[{"w":"Hey","s":0.1,"e":0.3,"j":false},{"w":"Lucy.","s":0.4,"e":0.8,"j":false}]}\n{"t":"fin"}\n')
+    expect(said).toEqual(['connected 1'])
+    const tr = new TokenTracker()
+    expect(got.map(m => tr.push(m)).at(-1)).toMatchObject({ done: [{ speaker: '1', text: 'Hey Lucy.', language: 'en' }], finalized: true })
+    expect(got.at(-1)!.total_audio_proc_ms).toBe(1000)
+  })
+
+  test('what is not such a line is left out', () => {
+    for (const bad of ['', 'x', '[]', 'null', '{"t":"nope"}', '{"t":"heard","s":"1"}', '{"t":"partial","words":{}}', '{"t":"commit","lang":"en","words":[{"w":1,"s":0,"e":1}]}', '{"t":"commit","lang":"en","words":[{"w":"a","s":null,"e":1}]}'])
+      expect(parseLine(bad)).toBeNull()
+    expect(parseLine(`{"t":"commit","lang":"en","words":[{"w":"${'a'.repeat(500)}","s":0,"e":1,"x":2}],"lid":1}`)).toEqual({ t: 'commit', lang: 'en', words: [{ w: 'a'.repeat(100), s: 0, e: 1, j: false }] })
+  })
+
+  test('a failure that ends it is said once, and nothing after it counts', () => {
+    const { p, got, said, told } = stream()
+    p.lines('{"t":"error","msg":"slow"}\n{"t":"error","fatal":true,"msg":"no models"}\n{"t":"fin"}\n')
+    p.finalize()
+    expect(said).toEqual(['slow', 'fatal no models'])
+    expect(got).toEqual([]); expect(told).toEqual([])
+  })
+
+  test('where its audio is: as the page says, going on while the mic is on, still when it is off', async () => {
+    const { p } = stream()
+    expect([p.sentMs, p.speaking()]).toEqual([0, false])
+    expect(p.voice({ speaking: true, ms: 1500, quiet: 'x' })).toEqual({ speaking: true })
+    await Bun.sleep(60)
+    expect(p.sentMs).toBeGreaterThanOrEqual(1550); expect(p.sentMs).toBeLessThan(1900)
+    expect(p.speaking()).toBe(true)
+    expect(p.voice({ speaking: false, on: false, ms: 2000, quiet: 1300.4, floor: 31.6 })).toEqual({ speaking: false, quiet: 1300, floor: 32 })
+    await Bun.sleep(60)
+    expect([p.sentMs, p.speaking()]).toEqual([2000, false])
   })
 })
 
@@ -274,6 +329,87 @@ describe('LIVE_STT=soniox: only Soniox', () => {
     const p = await startServer({ LIVE_STT: 'soniox' })
     const C = await client(p, 'tinyasr')
     expect(await C.wait(m => m.type === 'ready')).toMatchObject({ stt: 'soniox', engines: ['soniox'] })
+    C.ws.close()
+  })
+})
+
+describe('the phone hears it: only the words come', () => {
+  const say = (c: Client, m: object) => c.ws.send(JSON.stringify(m))
+  const words = (t: string, ws: string[], at = 0.1) => JSON.stringify({ t, lang: 'en', words: ws.map((w, i) => ({ w, s: at + i * 0.3, e: at + i * 0.3 + 0.2, j: false })) }) + '\n'
+  const dir = () => join(CALLS, readdirSync(CALLS).sort().at(-1)!)
+  const settled = () => Bun.sleep(150)
+
+  test('with LIVE_STT=tinyasr it is taken too, when the app asks as the call starts; what was used last stays', async () => {
+    const p = await startServer({ LIVE_STT: 'tinyasr', LIVE_TINYASR_LANGUAGES: 'en,fa' })
+    const last = prefs().stt, helpers = frames(LOG).filter(f => f.args).length, asked = prompts().length
+    const C = await client(p)
+    expect(await C.wait(m => m.type === 'ready')).toMatchObject({ stt: 'tinyasr', engines: ['tinyasr'], phone: true, endSilenceMs: 1300 })
+    say(C, { type: 'engine', name: 'phone' })
+    // the first language only: the app has no language guesser
+    expect(await C.wait(m => m.type === 'asr')).toEqual({ type: 'asr', op: 'start', languages: ['en'], terms: ['Lucy', 'Hey Lucy', 'Lucie', 'Hey Lucie', 'لوسی'] })
+    expect(await C.wait(m => m.type === 'engine')).toEqual({ type: 'engine', name: 'phone', engines: ['tinyasr'], languages: ['en'] })
+    expect(prefs().stt).toBe(last)
+
+    // said, and ended by the page after its own quiet
+    say(C, { type: 'asr', text: '{"t":"ready","langs":["en"],"lang":"en","lid":false}\n' })
+    say(C, { type: 'voice', speaking: true, ms: 100 })
+    say(C, { type: 'asr', text: words('partial', ['What', 'time']) })
+    expect((await C.wait(m => m.type === 'live' && m.turns.length)).turns[0]).toMatchObject({ speaker: '1', text: 'What time' })
+    say(C, { type: 'engine', name: 'tinyasr' })
+    expect(await C.wait(m => m.type === 'engine' && m.error)).toMatchObject({ name: 'phone', error: 'it is picked when a call starts' })
+    say(C, { type: 'voice', speaking: false, ms: 2600, quiet: 1300, floor: 30 })
+    say(C, { type: 'asr', text: words('commit', ['What', 'time', 'is', 'it?']) + '{"t":"fin"}\n' })
+    expect((await C.wait(m => m.type === 'lines')).lines[0]).toMatchObject({ role: 'me', text: 'What time is it?' })
+    await C.wait(m => m.type === 'bot')
+    expect(prompts().slice(asked).map(x => x.prompt)).toEqual(['What time is it?'])
+
+    // audio that comes all the same goes nowhere, and is not kept
+    C.ws.send(new Uint8Array(3200)); await settled()
+    expect(frames(LOG).filter(f => f.args).length).toBe(helpers)
+    expect(existsSync(join(dir(), 'mic.wav'))).toBe(false)
+    const trace = readTrace(dir())
+    expect(trace.filter(l => l.stage === 'audio').map(l => l.msg)).toEqual(['audio came although the phone hears the call: dropped'])
+    expect(requestTimings(trace)[0].wait).toBeGreaterThanOrEqual(1300)   // the quiet counts, as when it is measured here
+    C.ws.close()
+  })
+
+  test('someone speaking again holds what was said; the button ends the piece through the page', async () => {
+    const C = await client(port, 'phone')
+    expect(await C.wait(m => m.type === 'ready')).toMatchObject({ stt: 'phone', engines: ['soniox', 'tinyasr'] })
+    await C.wait(m => m.type === 'asr')
+    expect(C.got.findIndex(m => m.type === 'asr')).toBeGreaterThan(C.got.findIndex(m => m.type === 'ready'))   // the page knows by then
+    const asked = prompts().length
+    say(C, { type: 'asr', text: words('commit', ['Tell', 'me', 'a', 'joke.']) + '{"t":"fin"}\n' })
+    say(C, { type: 'voice', speaking: true, ms: 4000 })
+    await C.wait(m => m.type === 'waiting')
+    expect(prompts().length).toBe(asked)
+    say(C, { type: 'voice', speaking: false, ms: 4500 })
+    expect(await until(() => prompts().length === asked + 1)).toBe(true)
+    await C.wait(m => m.type === 'bot')   // answered: what is said next is a request of its own
+    say(C, { type: 'hold', on: true }); say(C, { type: 'asr', text: words('partial', ['Thanks'], 5) })
+    say(C, { type: 'hold', on: false })
+    expect(await C.wait(m => m.type === 'asr' && m.op === 'end')).toEqual({ type: 'asr', op: 'end' })
+    say(C, { type: 'asr', text: words('commit', ['Thanks', 'Lucy.'], 5) + '{"t":"fin"}\n' })
+    expect(await until(() => prompts().at(-1).prompt === 'Thanks Lucy.')).toBe(true)
+    // the wake words changed: the phone listens for them now
+    say(C, { type: 'wake', words: 'Max' })
+    expect((await C.wait(m => m.type === 'asr' && m.op === 'terms')).terms).toEqual(['Max', 'Hey Max'])
+    say(C, { type: 'wake', words: 'Lucy, Lucie, لوسی' })
+    // it cannot go on: said, and no other engine takes over by itself
+    say(C, { type: 'asr', text: '{"t":"error","fatal":true,"msg":"no space left"}\n' })
+    expect((await C.wait(m => m.type === 'status' && /stopped/.test(m.text))).text).toBe('The hearing on this phone stopped: no space left. Pick another under “Hears with” in the app\'s settings.')
+    const before = [sonioxBytes, frames(LOG).length]
+    C.ws.send(new Uint8Array(3200)); await settled()
+    expect([sonioxBytes, frames(LOG).length]).toEqual(before)
+    C.ws.close()
+  })
+
+  test('LIVE_STT=soniox does not take it', async () => {
+    const p = await startServer({ LIVE_STT: 'soniox' })
+    const C = await client(p, 'phone')
+    expect(await C.wait(m => m.type === 'ready')).toMatchObject({ stt: 'soniox', phone: false })
+    say(C, { type: 'engine', name: 'phone' })
+    expect(await C.wait(m => m.type === 'engine')).toMatchObject({ name: 'soniox', error: 'phone is not set up on this server' })
     C.ws.close()
   })
 })

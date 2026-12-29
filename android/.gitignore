@@ -9,3 +9,6 @@ captures/
 *.aab
 *.jks
 *.keystore
+
+# The hearing on the phone (asr-setup.sh builds and unpacks it here)
+app/asr/

@@ -40,13 +40,14 @@ class Prefs(context: Context) {
         set(v) = p.edit().putBoolean("appMic", v).apply()
 
     /**
-     * What hears the call: "soniox" (the cloud; tells voices apart), "tinyasr" (on the
-     * server; every voice is you), or "" for the one used last. Sent to the page as the
-     * call starts; the server ignores one it doesn't offer (LIVE_STT on the server).
+     * What hears the call: [PHONE] (tinyasr in this app: the voice stays on the phone),
+     * "tinyasr" (on the server; every voice is you, as on the phone) or "soniox" (the
+     * cloud; tells voices apart). Sent to the page as the call starts; the server uses its
+     * own when it doesn't offer the one picked (LIVE_STT on the server).
      */
-    var stt: String
-        get() = p.getString("stt", "") ?: ""
-        set(v) = p.edit().putString("stt", v).apply()
+    var hears: String
+        get() = p.getString("hears", PHONE) ?: PHONE
+        set(v) = p.edit().putString("hears", v).apply()
 
     /**
      * For a music app that goes on playing when asked to make room: press its pause key
@@ -57,6 +58,8 @@ class Prefs(context: Context) {
         set(v) = p.edit().putBoolean("keyFallback", v).apply()
 
     companion object {
+        const val PHONE = "phone"
+
         private val LINK = Regex("""https://[A-Za-z0-9.-]+(?::\d+)?/[0-9a-fA-F-]{36}""")
 
         /** The /live link in a piece of text (a pasted or shared message), if there is one. */

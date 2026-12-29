@@ -79,6 +79,8 @@ class CallService : Service() {
     private var origin = ""
     private var audio: AudioEngine? = null
     private val wake = WakeWord(::wokeOnMicThread, ::log)
+    private var asr: PhoneAsr? = null          // the call heard on this phone, once the page asks for it
+    private val hasAsr by lazy { AsrFiles.available(this) }
 
     // Used by the mic's thread.
     @Volatile private var forward = false      // mic audio goes to the page
@@ -139,6 +141,7 @@ class CallService : Service() {
         main.removeCallbacksAndMessages(null)
         audio?.stop(); audio = null
         wake.close()
+        asr?.shutdown(); asr = null
         music.release(true)
         webView?.let { destroyView(it) }; webView = null
         wakeLock?.let { if (it.isHeld) it.release() }
@@ -192,6 +195,7 @@ class CallService : Service() {
         main.removeCallbacks(quietAfterAnswer)
         forward = false; listen = false
         audio?.stop(); audio = null
+        asr?.stop()
         music.release(true); phase = Phase.IDLE
         webView?.let { destroyView(it) }; webView = null
         wakeLock?.let { if (it.isHeld) it.release() }
@@ -302,6 +306,7 @@ class CallService : Service() {
         main.removeCallbacks(quietAfterAnswer)
         pageStarted = false; pageMic = false; speaking = false; waitingAck = false
         forward = false; listen = false
+        asr?.stop()
         if (phase != Phase.IDLE || music.holding) music.release(true)
         phase = Phase.IDLE
         updateMic()
@@ -321,7 +326,9 @@ class CallService : Service() {
                     JSONObject().put("type", "hello")
                         .put("autostart", startedOnce || fresh).put("fresh", fresh && !startedOnce)
                         .put("mic", if (appMic) "app" else "page")
-                        .put("stt", prefs.stt)
+                        // an app built without its own hearing has nothing to offer there
+                        .put("stt", if (prefs.hears == Prefs.PHONE && !hasAsr) "" else prefs.hears)
+                        .put("asr", hasAsr)
                 )
                 log("app ready (Android ${Build.VERSION.RELEASE}, ${Build.MODEL})")
             }
@@ -387,6 +394,7 @@ class CallService : Service() {
                 }
                 listenIfWanted()
             }
+            "asr" -> { onAsr(m); return }      // ten times a second: nothing to refresh
             // what the bot said to "Sign in to Claude"
             "login" -> {
                 val t = m.optString("text").take(300)
@@ -427,6 +435,34 @@ class CallService : Service() {
             phase = Phase.IDLE
             log("answer over: music may play again")
             refresh()
+        }
+    }
+
+    // ---- hearing on this phone ---------------------------------------------------
+
+    /** The page's requests to [PhoneAsr]; what it hears goes back with the page's own id. */
+    private fun onAsr(m: JSONObject) {
+        fun list(name: String): List<String> {
+            val a = m.optJSONArray(name) ?: return emptyList()
+            return (0 until a.length()).map { a.optString(it) }.filter { it.isNotBlank() }
+        }
+        when (m.optString("op")) {
+            "start" -> {
+                val a = asr ?: PhoneAsr(
+                    models = { AsrFiles.ready(this) },
+                    say = { id, lines -> main.post { bridge.send(JSONObject().put("type", "asr").put("id", id).put("text", lines)) } },
+                    log = ::log,
+                ).also { asr = it }
+                a.start(m.optInt("id"), list("languages").ifEmpty { listOf("en") }, list("terms"))
+            }
+            "audio" -> try {
+                asr?.audio(Base64.decode(m.optString("b64"), Base64.DEFAULT))
+            } catch (e: IllegalArgumentException) {
+                // not base64: a piece less
+            }
+            "end" -> asr?.end()
+            "terms" -> asr?.terms(list("terms"))
+            "stop" -> asr?.stop()
         }
     }
 

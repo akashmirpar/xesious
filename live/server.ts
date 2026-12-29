@@ -48,6 +48,7 @@ import { ARMED_MS, CallState, CALL_MODES, callWord, quietAfter, requestText, sen
 import { kwsPhrases } from './kws'
 import { CallRecorder, pruneCalls, pcmToWav } from './recorder'
 import { Vad } from './vad'
+import { PhoneStream } from './phoneasr'
 import { usageOf } from '../lib'
 import { UsageLedger } from '../usage'
 
@@ -155,8 +156,11 @@ const TINYASR = {
 // Which hears the call. LIVE_STT=soniox or LIVE_STT=tinyasr: only that one, for every
 // call. Not set: picked when the call starts (the page's start screen, or the app's
 // settings), else the one this person used last; the browser's own when neither is there.
-type Engine = 'soniox' | 'tinyasr'
+// 'phone': the Android app's own tinyasr hears it, and only the words come here
+// (live/phoneasr.ts). Only when the app asks for it, so it is not among engines().
+type Engine = 'soniox' | 'tinyasr' | 'phone'
 const STT_ONLY = process.env.LIVE_STT || ''
+const PHONE_OK = STT_ONLY !== 'soniox'
 function engines(): Engine[] {
   const e: Engine[] = []
   if (SONIOX_KEY) e.push('soniox')
@@ -164,8 +168,10 @@ function engines(): Engine[] {
   const only = e.filter(x => x === STT_ONLY)
   return only.length ? only : e
 }
-const languagesOf = (e: Engine | undefined): string[] => e === 'tinyasr' ? TINYASR.languages : e === 'soniox' ? SONIOX.languages : ['en']
+// The app has no language guesser (tinylid): it hears the first of tinyasr's languages.
+const languagesOf = (e: Engine | undefined): string[] => e === 'phone' ? TINYASR.languages.slice(0, 1) : e === 'tinyasr' ? TINYASR.languages : e === 'soniox' ? SONIOX.languages : ['en']
 function engineFor(who: string, asked?: unknown): Engine | undefined {
+  if (asked === 'phone' && PHONE_OK) return 'phone'
   const have = engines(), p = loadPrefs()
   const last = Object.hasOwn(p, who) ? p[who]?.stt : undefined
   return have.find(e => e === asked) ?? have.find(e => e === last) ?? have[0]
@@ -392,6 +398,9 @@ type Conn = {
   photoKey?: string; budget?: { n: number; since: number }
   me?: number   // the link's owner: what waits on them is told to the call
   got?: { bytes: number; wire: number; since: number; quiet?: number }
+  // messages about what the phone hears, counted apart from the budget; audio that came
+  // here although the phone hears the call (dropped, and said once)
+  phoneMsgs?: { n: number; since: number }; phoneAudio?: boolean
   // the mic as Opus (live/opus.ts), made on its first Opus message
   opus?: OpusIn
   // the Cloudflare site the page's connection came in through (cf-ray), e.g. FRA
@@ -537,7 +546,7 @@ function runTurn(ws: WS, req: Req) {
   let noticeSilent = false
   const pauseForNotice = async () => {
     const t = Date.now()
-    while (alive() && Date.now() - t < NOTICE_WAIT_MS && (ws.data.vad?.speaking() || ws.data.held || ws.data.hold.texts.length)) await new Promise(r => setTimeout(r, 200))
+    while (alive() && Date.now() - t < NOTICE_WAIT_MS && (speakingNow(ws) || ws.data.held || ws.data.hold.texts.length)) await new Promise(r => setTimeout(r, 200))
     if (alive() && Date.now() - t >= NOTICE_WAIT_MS) { noticeSilent = true; rec?.trace('voice', 'notice not spoken: no pause') }
   }
   const pump = async () => {
@@ -691,6 +700,16 @@ function withinBudget(ws: WS): boolean {
   if (Date.now() - b.since > 10_000) { b.n = 0; b.since = Date.now() }
   return ++b.n <= 60
 }
+// What a call heard on the phone says: a line for each change of its words (at most ten a
+// second), and how the audio goes.
+function withinPhoneBudget(ws: WS): boolean {
+  const b = ws.data.phoneMsgs ??= { n: 0, since: Date.now() }
+  if (Date.now() - b.since > 10_000) { b.n = 0; b.since = Date.now() }
+  return ++b.n <= 400
+}
+const phoneOf = (ws: WS) => ws.data.stt instanceof PhoneStream ? ws.data.stt : undefined
+// Is anyone speaking right now: in the audio here, or as the phone says of its own.
+const speakingNow = (ws: WS): boolean => phoneOf(ws)?.speaking() ?? !!ws.data.vad?.speaking()
 function topicsSoon(ws: WS) {
   if (!ws.data.desk || ws.data.topicsSoon) return
   ws.data.topicsSoon = setTimeout(() => { ws.data.topicsSoon = undefined; void sendTopics(ws) }, 400)
@@ -851,7 +870,7 @@ function flush(ws: WS, force: boolean) {
   // someone else's (whose words would be in the open piece).
   const mineOpen = !!tracker && call.main !== null && tracker.openWordEnd(call.main) !== null
   const othersOpen = !!tracker && call.main !== null && tracker.openWordEnd(call.main, true) !== null
-  const stillTalking = mineOpen || (!!ws.data.vad?.speaking() && !othersOpen)
+  const stillTalking = mineOpen || (speakingNow(ws) && !othersOpen)
   const d = sendDecision({ text, waitedMs: Date.now() - h.since, stillTalking, force, maxWaitMs: MAX_WAIT_MS })
   if (!d.send) {
     if (h.waitingSaid !== d.why) { h.waitingSaid = d.why; ws.data.rec?.trace('decide', d.why, { text }) }
@@ -944,10 +963,14 @@ function startHearing(ws: WS) {
       const timing = { end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS }
       rec.trace(engine, n > 1 ? (engine === 'soniox' ? 'reconnected; speaker numbers start over' : 'started again') : engine === 'soniox' ? 'connected' : 'started', engine === 'soniox'
         ? { model: SONIOX.model, languages: SONIOX.languages, endpoint_ms: SONIOX.endpointMs, ...timing }
-        : { languages: TINYASR.languages, args: TINYASR.args, ...timing })
+        : { languages: languagesOf(engine), ...(engine === 'tinyasr' ? { args: TINYASR.args } : {}), ...timing })
     },
     status: (s: string) => { rec.trace(engine, s); out(ws, { type: 'status', text: s }) },
-    fatal: (s: string) => { rec.trace(engine, `stopped: ${s}`); out(ws, { type: 'status', text: `speech recognition stopped: ${s}` }) },
+    fatal: (s: string) => {
+      rec.trace(engine, `stopped: ${s}`)
+      // Not handed to another engine by itself: that would send the mic's audio out after all.
+      out(ws, { type: 'status', text: engine === 'phone' ? `The hearing on this phone stopped: ${s}. Pick another under “Hears with” in the app's settings.` : `speech recognition stopped: ${s}` })
+    },
     message: (m: import('./soniox').SonioxMessage) => {
       const r = tracker.push(m)
       if (firstWords && r.live.length) { firstWords = false; rec.trace(engine, 'first words back', { text: r.live.map(t => t.text).join(' ') }) }
@@ -989,7 +1012,10 @@ function startHearing(ws: WS) {
       if (why && end !== ws.data.endedFor) { ws.data.endedFor = end ?? undefined; rec.trace(engine, `${why}: ending the piece`); ws.data.stt!.finalize() }
     },
   }
-  ws.data.stt = engine === 'tinyasr'
+  if (engine === 'phone') {
+    const p = ws.data.stt = new PhoneStream({ languages: languagesOf(engine), terms: sonioxTerms(call.wake) }, handlers, m => out(ws, { type: 'asr', ...m }))
+    p.start()
+  } else ws.data.stt = engine === 'tinyasr'
     ? new TinyAsrStream({ ...TINYASR, terms: sonioxTerms(call.wake) }, handlers)
     : new SonioxStream({ ...SONIOX, key: SONIOX_KEY, terms: sonioxTerms(call.wake) }, handlers)
 }
@@ -1011,7 +1037,7 @@ function wokeIdle(ws: WS, at: number, ms = WOKE_IDLE_MS) {
     ws.data.wokeIdle = undefined
     if ((ws.data.askedAt ?? 0) >= at || ws.readyState !== 1) return
     const call = ws.data.call, t = ws.data.tracker
-    const talking = ws.data.hold.texts.length > 0 || (!!t && !!call && call.main !== null && t.openWordEnd(call.main) !== null) || !!ws.data.vad?.speaking()
+    const talking = ws.data.hold.texts.length > 0 || (!!t && !!call && call.main !== null && t.openWordEnd(call.main) !== null) || speakingNow(ws)
     if (talking) return wokeIdle(ws, at, Math.min(3000, WOKE_IDLE_MS))
     ws.data.rec?.trace('voice', `nothing asked after the wake: mic off again`)
     out(ws, { type: 'mic', on: false, ms: 0, why: 'nothing_asked' })
@@ -1154,6 +1180,16 @@ const server = Bun.serve<Conn>({
     },
   },
 })
+// What the page says of a call heard on the phone: the app's lines, and how its audio
+// goes, in place of what audioIn() measures when the audio comes here.
+function phoneIn(ws: WS, msg: any) {
+  const p = phoneOf(ws)
+  if (!p) return
+  if (msg.type === 'asr') { if (typeof msg.text === 'string') p.lines(msg.text); return }
+  const was = p.speaking(), v = p.voice(msg)
+  if (!was && v.speaking && ws.data.hold.texts.length) scheduleFlush(ws)   // the caller started again
+  if (v.quiet !== undefined) ws.data.rec?.trace('phone', `${v.quiet} ms of quiet in the audio: ending the piece`, { noise_floor: v.floor })
+}
 // Mic audio (16 kHz mono 16-bit PCM) in: the recording, the page's count, Soniox, the quiet.
 function audioIn(ws: WS, pcm: Uint8Array) {
   ws.data.rec?.audio(pcm)
@@ -1191,6 +1227,8 @@ function onMessage(ws: WS, raw: string | Buffer) {
       // Mic audio: 16 kHz mono 16-bit PCM, or Opus (live/opus.ts) decoded to it.
       if (typeof raw !== 'string') {
         if (!ws.data.authed) return
+        // The phone hears this call: its audio is not wanted here, and not kept.
+        if (ws.data.engine === 'phone') { if (!ws.data.phoneAudio) { ws.data.phoneAudio = true; ws.data.rec?.trace('audio', 'audio came although the phone hears the call: dropped') } return }
         const msg = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer)
         const g = ws.data.got ??= { bytes: 0, wire: 0, since: Date.now() }
         g.wire += msg.byteLength
@@ -1220,7 +1258,7 @@ function onMessage(ws: WS, raw: string | Buffer) {
         ws.data.vad = new Vad()
         ws.data.me = link.user?.id
         const engine = ws.data.engine = engineFor(prefsKey(ws), msg.stt)
-        if (engine && msg.stt === engine) savePref(prefsKey(ws), { stt: engine })
+        if (engine && engine !== 'phone' && msg.stt === engine) savePref(prefsKey(ws), { stt: engine })
         ws.data.rec = new CallRecorder(CALLS_DIR, msg.uuid, {
           topic: link.key, cwd: link.cwd, model: link.model || DEFAULT_MODEL, permission: ws.data.permission, stt: engine ?? 'browser',
           ...(engine === 'tinyasr' ? { tinyasr: { languages: TINYASR.languages, args: TINYASR.args, end_silence_ms: END_SILENCE_MS, quiet_ms: QUIET_MS, quiet_done_ms: QUIET_DONE_MS, max_wait_ms: MAX_WAIT_MS } } : {}),
@@ -1234,7 +1272,6 @@ function onMessage(ws: WS, raw: string | Buffer) {
         ws.data.call.mode = modeFrom(msg.mode) ?? 'interactive'
         ws.data.call.wake = wakeFor(prefsKey(ws))
         ws.data.call.othersMayCall = othersFor(prefsKey(ws))
-        if (engine) startHearing(ws)   // after the wake words: it is told to expect them
         ws.data.rec.trace('page', `mode: ${ws.data.call.mode}`, { wake: ws.data.call.wake, others_may_call: ws.data.call.othersMayCall })
         // While open: the link is in use; and a link revoked (a new /live) or expired
         // closes the page, not just its next turn.
@@ -1244,10 +1281,14 @@ function onMessage(ws: WS, raw: string | Buffer) {
           ws.data.topicsTimer = setInterval(() => { if (!linkHolds(ws)) return; stampUsed(ws.data.uuid); void sendTopics(ws) }, TOPICS_EVERY_MS)
         } else ws.data.topicsTimer = setInterval(() => { if (linkHolds(ws)) stampUsed(ws.data.uuid) }, 60_000)
         const mode = ws.data.permission!.includes('--dangerously-skip-permissions') ? 'bypass' : ws.data.permission![ws.data.permission!.indexOf('--permission-mode') + 1]
-        out(ws, { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: engine ?? 'browser', engines: engines(), languages: languagesOf(engine), audio: OPUS_OK ? ['pcm', 'opus'] : ['pcm'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(engine && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) })
+        out(ws, { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: engine ?? 'browser', engines: engines(), phone: PHONE_OK, languages: languagesOf(engine), endSilenceMs: END_SILENCE_MS, audio: OPUS_OK ? ['pcm', 'opus'] : ['pcm'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(engine && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) })
+        // After the wake words (it is told to expect them), and after `ready`: the phone's
+        // hearing is started by a message to the page.
+        if (engine) startHearing(ws)
         return
       }
       if (!ws.data.authed) return
+      if (msg.type === 'asr' || msg.type === 'voice') { if (withinPhoneBudget(ws)) phoneIn(ws, msg); return }
       if (msg.type !== 'ping' && !withinBudget(ws)) { if (ws.data.budget!.n === 61) ws.data.rec?.trace('page', 'too many messages: dropping them for a few seconds'); return }
       const call = ws.data.call!, rec = ws.data.rec!
       switch (msg.type) {
@@ -1304,18 +1345,19 @@ function onMessage(ws: WS, raw: string | Buffer) {
           if (!w.length) { out(ws, { type: 'wake', words: call.wake, error: 'needs at least one word' }); return }
           call.wake = w
           savePref(prefsKey(ws), { wake: w })
-          rec.trace('page', `wake words changed (${ws.data.engine === 'tinyasr' ? 'tinyasr listens for them now' : 'Soniox expects them from its next connection'})`, { wake: w })
+          rec.trace('page', `wake words changed (${ws.data.engine === 'soniox' ? 'Soniox expects them from its next connection' : 'tinyasr listens for them now'})`, { wake: w })
           ws.data.stt?.setTerms(sonioxTerms(w))
           out(ws, { type: 'wake', words: w, ...(ws.data.engine ? { kws: kwsFor(w) ?? null } : {}) })
           return
         }
-        // Which hears the call, Soniox or tinyasr: picked as the call starts (the page's start
-        // screen, or the app's settings), before any audio; it stays for the whole call.
+        // Which hears the call, Soniox, tinyasr or the phone: picked as the call starts (the
+        // page's start screen, or the app's settings), before any audio; it stays for the whole call.
         case 'engine': {
-          const have = engines(), e = have.find(x => x === msg.name), name = ws.data.engine ?? 'browser'
-          if (!e || !ws.data.engine) { out(ws, { type: 'engine', name, engines: have, error: `${String(msg.name).slice(0, 20)} is not set up on this server` }); return }
-          if (e !== ws.data.engine && ws.data.audioIn) { out(ws, { type: 'engine', name, engines: have, error: 'it is picked when a call starts' }); return }
-          savePref(prefsKey(ws), { stt: e })
+          const have = engines(), name = ws.data.engine ?? 'browser'
+          const e: Engine | undefined = msg.name === 'phone' && PHONE_OK ? 'phone' : have.find(x => x === msg.name)
+          if (!e || (!ws.data.engine && e !== 'phone')) { out(ws, { type: 'engine', name, engines: have, error: `${String(msg.name).slice(0, 20)} is not set up on this server` }); return }
+          if (e !== ws.data.engine && (ws.data.audioIn || phoneOf(ws)?.sentMs)) { out(ws, { type: 'engine', name, engines: have, error: 'it is picked when a call starts' }); return }
+          if (e !== 'phone') savePref(prefsKey(ws), { stt: e })
           if (e !== ws.data.engine) {
             rec.trace('page', `hears with ${e}, picked as the call starts`)
             ws.data.stt?.close(); ws.data.stt = undefined

@@ -307,14 +307,17 @@ const NATIVE = window.XesiousNative || null
 let nativeAuto=false, nativeSaid='', nativeMic=false, nativeFresh=false
 function nativePost(m){ try{ NATIVE?.postMessage(JSON.stringify(m)) }catch{} }
 let ws, actx, stt='browser', mainSpeaker=null
-// The server hears the call (Soniox, or tinyasr on the server), or else the browser does.
+// The server hears the call (Soniox, or tinyasr on the server), the app on this phone does
+// (`phone`: tinyasr in it, see "hearing on this phone"), or else the browser does.
 // `engines`: the ones the server offers, picked from on the start screen (in the app: its
 // settings, `nativeStt`) and kept for the whole call; `sttPick`: the one picked last here.
 let engines=[], nativeStt='', langs=['fa','en']   // langs: what it is heard in
 const langText=()=>langs.length===1 ? `${{en:'English', fa:'Farsi'}[langs[0]]||langs[0]} only` : langs.map(l=>({en:'English', fa:'Farsi'})[l]||l).join(' and ')
 const sttKey='xesious-live-stt'
 let sttPick=''; try{ sttPick=localStorage.getItem(sttKey)||'' }catch{}
-const serverStt=()=>stt==='soniox' || stt==='tinyasr'
+const serverStt=()=>stt==='soniox' || stt==='tinyasr' || stt==='phone'
+let phoneOk=false, nativeAsr=false   // the server takes it; the app has it
+const heardBy=()=>stt==='phone' ? `heard on this phone (tinyasr), ${langText()}: your voice stays on it, only the words are sent` : stt==='tinyasr' ? `heard on the server (tinyasr), ${langText()}; every voice is you` : `heard by Soniox, ${langText()}; the first voice heard is you`
 let micOn=false, talking=false            // mic on (hands-free) / talk held (button or Space)
 let micStream=null, micNode=null, micSrc=null, workletReady=false
 let botSpeaking=false
@@ -394,7 +397,7 @@ function connect(){
   setDot('busy'); if(!everReady) pendingSys('connecting…')
   ws.onopen = ()=> ws.send(JSON.stringify({type:'auth', uuid, device:deviceToken(), agent:navigator.userAgent, answers:answersMode, mode:callMode, stt:sttPick||undefined, net:netInfo()}))
   ws.onclose= ()=>{
-    callReady=false; lagShow(0)
+    callReady=false; lagShow(0); phoneStop()
     setDot('err'); running.clear(); showStop(); hush()
     if(final) return
     const wait=Math.min(10000, 500*2**retry++)
@@ -406,7 +409,7 @@ function connect(){
     if(typeof ev.data!=='string') return playChunk(ev.data)
     const m=JSON.parse(ev.data)
     switch(m.type){
-      case 'ready': if(NATIVE) trace('in the app', {mic: nativeMic ? 'app' : 'page'}); useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; engines=Array.isArray(m.engines)?m.engines:[]; langs=m.languages||langs; paintEngine(); paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
+      case 'ready': if(NATIVE) trace('in the app', {mic: nativeMic ? 'app' : 'page'}); useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; { const was=stt; stt=m.stt; if(retry && was==='phone' && stt!==was) sys('⚠️ The server no longer takes hearing on the phone: your voice goes to it now') } engines=Array.isArray(m.engines)?m.engines:[]; phoneOk=!!m.phone; endSilence=m.endSilenceMs||endSilence; langs=m.languages||langs; paintEngine(); paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
         if(m.desk && viewing!==null) ws.send(JSON.stringify({type:'view', topic:viewing}))
         $('#sub').textContent=(m.model||'')+(m.where && !m.desk?'  ·  '+m.where:''); chip('#mode', m.mode); setDot('on')
         if(retry){
@@ -417,7 +420,8 @@ function connect(){
           mainSpeaker=null; chip('#me','')
           if(started && serverStt()) startMic()
         }
-        else if(!everReady) sys(stt==='soniox' ? `connected — ${langText()}; the first voice heard is you (tap any line to change)` : stt==='tinyasr' ? `connected — heard on the server (tinyasr), ${langText()}; every voice is you` : 'connected — browser speech recognition (English)')
+        // in the app its settings may still pick another (nativeStart), which is said then
+        else if(!everReady) sys(stt==='browser' ? 'connected — browser speech recognition (English)' : NATIVE && nativeAuto && nativeWants() ? 'connected' : 'connected — '+heardBy()+(stt==='soniox' ? ' (tap any line to change)' : ''))
         retry=0; everReady=true
         if(!started){ if(NATIVE && nativeAuto) nativeStart(); else $('#start').style.display='flex' }
         break
@@ -443,10 +447,12 @@ function connect(){
       case 'engine': {
         if(Array.isArray(m.engines)) engines=m.engines
         if(Array.isArray(m.languages)) langs=m.languages
-        if(m.error) sys('Hearing not changed: '+m.error)
-        else { const was=stt; stt=m.name; if(was!==stt && started) sys(stt==='tinyasr' ? `heard on the server (tinyasr), ${langText()}; every voice is you` : `heard by Soniox, ${langText()}; the first voice heard is you`) }
+        if(m.error){ sys('Hearing not changed: '+m.error); if(m.name!=='phone') phoneStop(); stt=m.name }
+        else { const was=stt; stt=m.name; if((was!==stt || picking) && started) sys(heardBy()) }
+        picking=false
         paintEngine(); break
       }
+      case 'asr': phoneOp(m); break
       case 'others': othersOn=!!m.on; paintMode(); if(tipFor===$('#othersBtn')) showTip(tipFor); break
       case 'called': listening(m.ms||8000); nativePost({type:'phase', name:'listening'}); break
       case 'wake': if('kws' in m){ kwsCfg=m.kws||null; paintWakeMic(); if(kwsModel) kwsRecognizer() } if(Array.isArray(m.words)) wake=m.words; paintMode(); if(m.error) sys('wake word not changed: '+m.error); break
@@ -517,7 +523,7 @@ function micPiece(pcm, rms){
   mutedTalk(!live && level>0.35)
   health.made++
   if(live && ws?.readyState===1){ sendAudio(pcm); health.sent++ }
-  else if(wasLive) encFlush()
+  else if(wasLive) stt==='phone' ? phoneQuiet() : encFlush()
   wasLive=live
   if(!live){ if(!(NATIVE && nativeMic)) spot(pcm) } else wakeRing.length=0
 }
@@ -567,7 +573,7 @@ setInterval(()=>{
   if(!micStream || ws?.readyState!==1) return
   const now=performance.now(), wall=(now-health.at)/1000, clock=actx?(actx.currentTime-health.clock):0
   trace('audio health', {made:health.made, sent:health.sent, wall_s:+wall.toFixed(1), audio_clock_s:+clock.toFixed(1), buffered_kb:Math.round(ws.bufferedAmount/1024), hidden:document.hidden, ctx:actx?.state, mic:micOn, talking,
-    audio:useOpus?'opus':'pcm', up_kbit_s:+(upBytes*8/1000/Math.max(wall,0.1)).toFixed(1), rtt_ms:rttSummary(), net:netInfo()})
+    audio:stt==='phone'?'stays on the phone':useOpus?'opus':'pcm', up_kbit_s:+(upBytes*8/1000/Math.max(wall,0.1)).toFixed(1), rtt_ms:rttSummary(), net:netInfo()})
   upBytes=0
   health.made=0; health.sent=0; health.at=now; health.clock=actx?actx.currentTime:0
 }, 10000)
@@ -606,6 +612,7 @@ let opusCfg=null, useOpus=false, enc=null, encTs=0, encOut=[], encTimer=0, wasLi
   for(const c of OPUS_CFGS){ try{ const r=await AudioEncoder.isConfigSupported(c); if(r.supported){ opusCfg=c; return } }catch{} } })()
 function sendAudio(pcm){
   if(ws?.readyState!==1) return
+  if(stt==='phone') return phoneAudio(pcm)
   if(callReady) sentBytes+=pcm.byteLength
   if(useOpus && encode(pcm)) return
   ws.send(pcm); upBytes+=pcm.byteLength
@@ -629,6 +636,45 @@ function encSend(){
 function encFlush(){ if(enc && useOpus) enc.flush().then(encSend, ()=>{}) }
 function encReset(){ try{ enc?.close() }catch{}; enc=null; encTs=0; encOut=[]; clearTimeout(encTimer); encTimer=0 }
 function opusFail(e){ if(!useOpus) return; trace('opus encoder failed: raw audio from now', {error:String(e?.message||e).slice(0,200)}); useOpus=false; opusCfg=null; encReset() }
+// ---- hearing on this phone: the app's own tinyasr (live/phoneasr.ts has the server's side) ----
+// The mic's pieces go to the app and nowhere else; the app's lines go to the server, with
+// what the server measures itself on audio that reaches it: is anyone speaking (as
+// live/vad.ts), and the end of a piece after `endSilence` of quiet. The server says when
+// to start, what words to expect, and when else a piece ends (the talk button let go).
+let asrId=0, asrOn=false, asrQ=[], asrMs=0, endSilence=1300, picking=false
+const asrVad={floor:30, last:-1, voiced:0, ended:-1, speaking:false, said:0}
+function phoneOp(m){
+  if(stt!=='phone') return
+  if(m.op==='start'){
+    asrId++; asrOn=true; asrMs=0; Object.assign(asrVad, {last:-1, voiced:0, ended:-1, speaking:false, said:0})
+    nativePost({type:'asr', op:'start', id:asrId, languages:m.languages, terms:m.terms})
+    for(const p of asrQ.splice(0)) phoneAudio(p)   // said while it was being set up
+  }
+  else if(m.op==='stop') phoneStop()
+  else if(asrOn) nativePost({type:'asr', op:m.op, terms:m.terms})
+}
+function phoneStop(){ if(asrOn) nativePost({type:'asr', op:'stop'}); asrOn=false; asrQ=[] }
+function voiceSay(extra){ asrVad.said=asrMs; try{ if(ws?.readyState===1) ws.send(JSON.stringify({type:'voice', speaking:asrVad.speaking, ms:Math.round(asrMs), ...extra})) }catch{} }
+function phoneAudio(pcm){
+  if(!asrOn){ asrQ.push(pcm); if(asrQ.length>150) asrQ.shift(); return }
+  nativePost({type:'asr', op:'audio', b64:btoa(String.fromCharCode(...new Uint8Array(pcm)))})
+  asrMs+=pcm.byteLength/32
+  const v=asrVad, l=pcmRms(pcm)*32768, speech=l>Math.max(250, v.floor*4)
+  if(speech){ v.voiced++; v.last=asrMs } else { v.voiced=0; v.floor=v.floor*0.95+Math.min(l,250)*0.05 }
+  const quiet=v.last<0 ? 0 : asrMs-v.last-150, was=v.speaking
+  v.speaking=v.last>=0 && (quiet<0 || v.voiced>0)
+  // once for each quiet stretch, and not while the button is held
+  if(!talking && quiet>=endSilence && v.ended!==v.last){ v.ended=v.last; nativePost({type:'asr', op:'end'}); voiceSay({quiet:Math.round(quiet), floor:Math.round(v.floor)}) }
+  else if(v.speaking!==was || asrMs-v.said>=1000) voiceSay()
+}
+// The mic went off: what was said until then is whole, and nobody is speaking.
+function phoneQuiet(){
+  if(!asrOn || ws?.readyState!==1) return
+  asrVad.speaking=false; asrVad.voiced=0; asrVad.ended=asrVad.last
+  nativePost({type:'asr', op:'end'}); voiceSay({on:false})
+}
+function phoneLines(m){ if(asrOn && stt==='phone' && m.id===asrId && ws?.readyState===1) ws.send(JSON.stringify({type:'asr', text:String(m.text||'')})) }
+
 // Audio that isn't arriving. The server says how much it has got (heard, each second
 // of it); far less than was sent means the upload has stalled somewhere on the way, and
 // the call would just go quiet. Said at once, and past LAG_RECONNECT_S the connection
@@ -685,8 +731,10 @@ function paintEngine(){
   for(const g of document.querySelectorAll('#hears button')) g.classList.toggle('on', g.dataset.engine===stt)
 }
 function pickEngine(name){
-  if(!engines.includes(name) || name===stt) return
+  if(!(name==='phone' ? phoneOk : engines.includes(name)) || name===stt) return
   try{ ws?.send(JSON.stringify({type:'engine', name})) }catch{}
+  // at once, not when the server answers: none of the audio until then goes to it
+  if(name==='phone'){ stt=name; picking=true }
 }
 for(const g of document.querySelectorAll('#hears button')) g.onclick=()=>{
   sttPick=g.dataset.engine; try{ localStorage.setItem(sttKey, sttPick) }catch{}
@@ -1033,12 +1081,21 @@ function askLogin(){
   else { sys('🔑 not connected yet: try again in a moment'); nativePost({type:'login', ok:false, text:'Not connected yet: try again in a moment.'}) }
 }
 // The app's "Hears with" (its settings) is sent first: the server takes it before any audio.
-function nativeStart(){ const on=nativeFresh; nativeFresh=false; trace('started by the app', {mic_on:on, mode:callMode, hears:nativeStt||stt}); if(nativeStt){ sttPick=nativeStt; pickEngine(nativeStt) } startCall(callMode, on) }
+// (An app without its own hearing can't have the phone picked, whatever was picked before.)
+const nativeWants=()=>{ const w=nativeStt || (stt==='phone' && !nativeAsr ? engines[0] : ''); return w && w!==stt ? w : '' }
+function nativeStart(){
+  const on=nativeFresh, want=nativeWants(); nativeFresh=false
+  trace('started by the app', {mic_on:on, mode:callMode, hears:nativeStt||stt})
+  if(nativeStt) sttPick=nativeStt
+  if(want==='phone' && !phoneOk) sys('⚠️ The server does not take hearing on the phone (LIVE_STT): '+heardBy())
+  else if(want) pickEngine(want)
+  startCall(callMode, on)
+}
 const unb64=b=>Uint8Array.from(atob(b), c=>c.charCodeAt(0)).buffer
 function pcmRms(buf){ const a=new Int16Array(buf); let q=0; for(let i=0;i<a.length;i++){ const v=a[i]/32768; q+=v*v } return Math.sqrt(q/(a.length||1)) }
 function fromNative(m){
   switch(m.type){
-    case 'hello': nativeAuto=!!m.autostart; nativeFresh=!!m.fresh; nativeStt=typeof m.stt==='string' ? m.stt : ''
+    case 'hello': nativeAuto=!!m.autostart; nativeFresh=!!m.fresh; nativeStt=typeof m.stt==='string' ? m.stt : ''; nativeAsr=!!m.asr
       // Only before the call starts: the mic it already opened stays.
       if(!started) nativeMic=m.mic==='app'
       trace('in the app', {mic: nativeMic ? 'app' : 'page'})
@@ -1052,6 +1109,8 @@ function fromNative(m){
       const ok=woke(m.phrase, Number(m.conf)||0); if(!ok) wakeRing.length=0
       nativePost({type:'woke_ack', ok}); break }
     case 'wake_failed': kwsFail('app', m.error); nativeWake(); break
+    // what the app hears, a piece of its lines at a time
+    case 'asr': phoneLines(m); break
     case 'log': trace('app: '+String(m.msg||'').slice(0,300)); break
     // every 2 s: a hidden page's own timers are slowed, the app's aren't
     case 'tick': keepAlive(); if(ws && ws.readyState===3 && !final && Date.now()-connectAt>5000){ retry=0; connect() } break

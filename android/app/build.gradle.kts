@@ -13,8 +13,8 @@ android {
         applicationId = "app.xesious.live"
         minSdk = 30
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.6"
+        versionCode = 7
+        versionName = "0.7"
         // Phones of the last several years are all 64-bit ARM; the wake-word engine
         // (Vosk) brings ~9 MB per processor type, so the others are left out.
         ndk {
@@ -26,6 +26,11 @@ android {
         manifestPlaceholders["liveHost"] =
             (project.findProperty("xesious.liveHost") as String?) ?: "live.example.invalid"
     }
+
+    // The hearing on the phone, once asr-setup.sh has put it there (without it the app
+    // builds and works, and the server hears the call).
+    sourceSets["main"].assets.srcDir("asr/assets")
+    sourceSets["main"].jniLibs.srcDir("asr/jniLibs")
 
     buildTypes {
         release {
@@ -56,4 +61,7 @@ dependencies {
     // The wake word: Vosk, the same engine and model the /live page uses in a browser.
     implementation("net.java.dev.jna:jna:5.13.0@aar")
     implementation("com.alphacephei:vosk-android:0.3.47@aar")
+    // JNA also calls the hearing's library (PhoneAsr). Its test runs that on a computer.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("net.java.dev.jna:jna:5.13.0")
 }

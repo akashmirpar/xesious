@@ -261,21 +261,22 @@ class MainActivity : Activity() {
 
         col.addView(text("Hears with", 17f, bold = true), margins(top = 20))
         val hears = RadioGroup(this)
-        for ((key, label) in listOf(
-            "" to "The one used last",
+        val choices = listOf(
+            Prefs.PHONE to "This phone: your voice stays on it, only the words are sent (tinyasr)",
+            "tinyasr" to "The server (tinyasr)",
             "soniox" to "Soniox: the cloud, tells voices apart",
-            "tinyasr" to "tinyasr: on the server, every voice is you",
-        )) {
+        ).filter { it.first != Prefs.PHONE || AsrFiles.available(this) }
+        for ((key, label) in choices) {
             val r = RadioButton(this)
             r.id = View.generateViewId()
             r.text = label
             r.setTextColor(Color.WHITE)
-            r.isChecked = prefs.stt == key
-            r.setOnCheckedChangeListener { _, on -> if (on) prefs.stt = key }
+            r.isChecked = prefs.hears == key
+            r.setOnCheckedChangeListener { _, on -> if (on) prefs.hears = key }
             hears.addView(r)
         }
         col.addView(hears)
-        col.addView(text("Picked as a call starts, for the whole call. If the server is set to only one, it uses that one.", 13f, color = DIM))
+        col.addView(text("Picked as a call starts, for the whole call. If the server is set to only one, it uses that one (tinyasr there allows this phone too).", 13f, color = DIM))
 
         col.addView(text("Claude", 17f, bold = true), margins(top = 20))
         col.addView(text("If Claude is signed out on the server, it can't answer. Sign it in again from here: the sign-in link comes to you in Telegram, and you send back the code it shows.", 13f, color = DIM))

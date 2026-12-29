@@ -8,6 +8,12 @@ license = "GPL-3.0-or-later"
 publish = false
 description = "The live call's hearing with tinyasr (on this server, no cloud): 16 kHz audio in, words out as JSON lines"
 
+# The hearing itself: for the helper (src/main.rs), and as a library in the Android app
+# (src/phone.rs, built by android/asr-setup.sh).
+[lib]
+name = "xesious_asr"
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 # setup.sh puts tinyasr's source here (pinned, without its 1.3 GB of models)
 tinyasr = { path = "vendor/tinyasr" }
@@ -17,3 +23,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# In the app a panic is caught (src/phone.rs) instead of ending the call.
+[profile.phone]
+inherits = "release"
+panic = "unwind"
+strip = true
