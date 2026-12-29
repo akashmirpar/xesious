@@ -145,7 +145,9 @@ const TINYASR_DIR = process.env.LIVE_TINYASR_DIR || join(dirname(LINKS_FILE), 't
 const TINYASR = {
   bin: process.env.LIVE_TINYASR_BIN || join(TINYASR_DIR, 'xesious-tinyasr'),
   models: process.env.LIVE_TINYASR_MODELS || join(TINYASR_DIR, 'models'),
-  languages: SONIOX.languages,
+  // Its own setting: with several, a short or mixed sentence may be taken for the wrong
+  // one (2026-12-28: «سلام چطوری» came out as "Salam Chaitoi"). With one, it never guesses.
+  languages: (process.env.LIVE_TINYASR_LANGUAGES || SONIOX.languages.join(',')).split(',').map(s => s.trim()).filter(Boolean),
   // Measured on this server's calls (2026-12-26): ~45% of one core a call, words final
   // 0.3–2 s after the server ends the piece.
   args: (process.env.LIVE_TINYASR_ARGS ?? '--threads 2 --beam 1 --low-cpu').split(/\s+/).filter(Boolean),
@@ -162,6 +164,7 @@ function engines(): Engine[] {
   const only = e.filter(x => x === STT_ONLY)
   return only.length ? only : e
 }
+const languagesOf = (e: Engine | undefined): string[] => e === 'tinyasr' ? TINYASR.languages : e === 'soniox' ? SONIOX.languages : ['en']
 function engineFor(who: string, asked?: unknown): Engine | undefined {
   const have = engines(), p = loadPrefs()
   const last = Object.hasOwn(p, who) ? p[who]?.stt : undefined
@@ -1241,7 +1244,7 @@ function onMessage(ws: WS, raw: string | Buffer) {
           ws.data.topicsTimer = setInterval(() => { if (!linkHolds(ws)) return; stampUsed(ws.data.uuid); void sendTopics(ws) }, TOPICS_EVERY_MS)
         } else ws.data.topicsTimer = setInterval(() => { if (linkHolds(ws)) stampUsed(ws.data.uuid) }, 60_000)
         const mode = ws.data.permission!.includes('--dangerously-skip-permissions') ? 'bypass' : ws.data.permission![ws.data.permission!.indexOf('--permission-mode') + 1]
-        out(ws, { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: engine ?? 'browser', engines: engines(), audio: OPUS_OK ? ['pcm', 'opus'] : ['pcm'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(engine && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) })
+        out(ws, { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: engine ?? 'browser', engines: engines(), languages: languagesOf(engine), audio: OPUS_OK ? ['pcm', 'opus'] : ['pcm'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(engine && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) })
         return
       }
       if (!ws.data.authed) return
@@ -1319,7 +1322,7 @@ function onMessage(ws: WS, raw: string | Buffer) {
             ws.data.engine = e
             startHearing(ws)
           }
-          out(ws, { type: 'engine', name: e, engines: have })
+          out(ws, { type: 'engine', name: e, engines: have, languages: languagesOf(e) })
           return
         }
         // Whether others on the call may call it by name (Assistant mode): this person's, kept.

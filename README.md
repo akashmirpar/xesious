@@ -596,7 +596,8 @@ this is for holding a conversation.
   in its own process per call (`live/tinyasr`, Rust, GPL-3.0; ~45% of one core),
   English and Farsi, one language a sentence (tinylid picks it, and a sentence in
   the other is decoded again in it). It doesn't tell people apart: every voice is
-  you. `LIVE_TINYASR_ARGS` (default `--threads 2 --beam 1 --low-cpu`) trades speed
+  you. `LIVE_TINYASR_LANGUAGES=en` keeps it to one language, so it never guesses
+  which was spoken (`LIVE_LANGUAGES` otherwise). `LIVE_TINYASR_ARGS` (default `--threads 2 --beam 1 --low-cpu`) trades speed
   for accuracy.
 - **Two modes, picked with the start buttons** (the last one used is marked) and
   switched any time with the chip in the header:

@@ -228,7 +228,7 @@ describe('LIVE_STT not set: the engine is picked as the call starts', () => {
     expect(await B.wait(m => m.type === 'engine')).toMatchObject({ name: 'tinyasr', error: 'whisper is not set up on this server' })
     B.got.length = 0
     B.ws.send(JSON.stringify({ type: 'engine', name: 'soniox' }))
-    expect(await B.wait(m => m.type === 'engine')).toEqual({ type: 'engine', name: 'soniox', engines: ['soniox', 'tinyasr'] })
+    expect(await B.wait(m => m.type === 'engine')).toEqual({ type: 'engine', name: 'soniox', engines: ['soniox', 'tinyasr'], languages: ['en', 'fa'] })
     const helpers = frames(LOG).filter(f => f.args).length
     B.ws.send(new Uint8Array(640))
     expect(await until(() => sonioxBytes === 640)).toBe(true)
@@ -250,6 +250,22 @@ describe('LIVE_STT=tinyasr: only tinyasr', () => {
     await Bun.sleep(300)
     expect(sonioxBytes).toBe(before)
     C.ws.close()
+  })
+})
+
+describe('LIVE_TINYASR_LANGUAGES=en: English only', () => {
+  test('the helper and the page are told English only; Soniox keeps its own languages', async () => {
+    const p = await startServer({ LIVE_TINYASR_LANGUAGES: 'en' })
+    const C = await client(p, 'tinyasr')
+    expect(await C.wait(m => m.type === 'ready')).toMatchObject({ stt: 'tinyasr', languages: ['en'] })
+    const before = frames(LOG).filter(f => f.args).length
+    C.ws.send(new Uint8Array(640))
+    expect(await until(() => frames(LOG).filter(f => f.args).length === before + 1)).toBe(true)
+    expect(frames(LOG).filter(f => f.args).at(-1).args.slice(2, 4)).toEqual(['--langs', 'en'])
+    C.ws.close()
+    const S = await client(p, 'soniox')
+    expect(await S.wait(m => m.type === 'ready')).toMatchObject({ stt: 'soniox', languages: ['en', 'fa'] })
+    S.ws.close()
   })
 })
 

@@ -310,7 +310,8 @@ let ws, actx, stt='browser', mainSpeaker=null
 // The server hears the call (Soniox, or tinyasr on the server), or else the browser does.
 // `engines`: the ones the server offers, picked from on the start screen (in the app: its
 // settings, `nativeStt`) and kept for the whole call; `sttPick`: the one picked last here.
-let engines=[], nativeStt=''
+let engines=[], nativeStt='', langs=['fa','en']   // langs: what it is heard in
+const langText=()=>langs.length===1 ? `${{en:'English', fa:'Farsi'}[langs[0]]||langs[0]} only` : langs.map(l=>({en:'English', fa:'Farsi'})[l]||l).join(' and ')
 const sttKey='xesious-live-stt'
 let sttPick=''; try{ sttPick=localStorage.getItem(sttKey)||'' }catch{}
 const serverStt=()=>stt==='soniox' || stt==='tinyasr'
@@ -405,7 +406,7 @@ function connect(){
     if(typeof ev.data!=='string') return playChunk(ev.data)
     const m=JSON.parse(ev.data)
     switch(m.type){
-      case 'ready': if(NATIVE) trace('in the app', {mic: nativeMic ? 'app' : 'page'}); useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; engines=Array.isArray(m.engines)?m.engines:[]; paintEngine(); paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
+      case 'ready': if(NATIVE) trace('in the app', {mic: nativeMic ? 'app' : 'page'}); useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; engines=Array.isArray(m.engines)?m.engines:[]; langs=m.languages||langs; paintEngine(); paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
         if(m.desk && viewing!==null) ws.send(JSON.stringify({type:'view', topic:viewing}))
         $('#sub').textContent=(m.model||'')+(m.where && !m.desk?'  ·  '+m.where:''); chip('#mode', m.mode); setDot('on')
         if(retry){
@@ -416,7 +417,7 @@ function connect(){
           mainSpeaker=null; chip('#me','')
           if(started && serverStt()) startMic()
         }
-        else if(!everReady) sys(stt==='soniox' ? 'connected — Farsi and English; the first voice heard is you (tap any line to change)' : stt==='tinyasr' ? 'connected — heard on the server (tinyasr), Farsi and English; every voice is you' : 'connected — browser speech recognition (English)')
+        else if(!everReady) sys(stt==='soniox' ? `connected — ${langText()}; the first voice heard is you (tap any line to change)` : stt==='tinyasr' ? `connected — heard on the server (tinyasr), ${langText()}; every voice is you` : 'connected — browser speech recognition (English)')
         retry=0; everReady=true
         if(!started){ if(NATIVE && nativeAuto) nativeStart(); else $('#start').style.display='flex' }
         break
@@ -441,8 +442,9 @@ function connect(){
       case 'call_mode': if(m.byVoice && MODES[m.mode] && m.mode!==callMode){ callMode=m.mode; try{ localStorage.setItem(modeKey, m.mode) }catch{}; paintMode(); sys(MODES[m.mode].label+' mode, switched by voice') } break
       case 'engine': {
         if(Array.isArray(m.engines)) engines=m.engines
+        if(Array.isArray(m.languages)) langs=m.languages
         if(m.error) sys('Hearing not changed: '+m.error)
-        else { const was=stt; stt=m.name; if(was!==stt && started) sys(stt==='tinyasr' ? 'heard on the server (tinyasr), Farsi and English; every voice is you' : 'heard by Soniox, Farsi and English; the first voice heard is you') }
+        else { const was=stt; stt=m.name; if(was!==stt && started) sys(stt==='tinyasr' ? `heard on the server (tinyasr), ${langText()}; every voice is you` : `heard by Soniox, ${langText()}; the first voice heard is you`) }
         paintEngine(); break
       }
       case 'others': othersOn=!!m.on; paintMode(); if(tipFor===$('#othersBtn')) showTip(tipFor); break
