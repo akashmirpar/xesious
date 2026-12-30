@@ -538,5 +538,21 @@ contains "setup.sh downloads the CPU build, not the Vulkan one" "$PICK" "downloa
 contains "a failed download stops the setup" "$PICK" "download failed"
 
 echo
+echo "== browser/view.sh: what it does not understand is refused before anything is started =="
+VIEW="$PWD/browser/view.sh"
+OUT="$(bash "$VIEW" on tomorrow 2>&1; echo "rc=$?")"
+contains "a word that is no option is refused" "$OUT" "not understood: tomorrow"
+contains "…with a failing status" "$OUT" "rc=1"
+OUT="$(bash "$VIEW" on 500 2>&1; echo "rc=$?")"
+contains "more minutes than a view may last is refused" "$OUT" "minutes: 1 to 120"
+OUT="$(bash "$VIEW" on 0 2>&1; echo "rc=$?")"
+contains "so is none" "$OUT" "minutes: 1 to 120"
+OUT="$(bash "$VIEW" on 'ftp://example.com/x' 2>&1; echo "rc=$?")"
+contains "an address that is not http(s) is refused" "$OUT" "not understood: ftp://example.com/x"
+OUT="$(bash "$VIEW" 2>&1; echo "rc=$?")"
+contains "with no command it says how it is used" "$OUT" "browser/view.sh on [minutes] [phone|desktop] [url]"
+contains "…and fails" "$OUT" "rc=2"
+
+echo
 echo "-- $PASS passed, $FAIL failed --"
 [ "$FAIL" -eq 0 ]

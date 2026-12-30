@@ -1,0 +1,26 @@
+# The bot's browser (browser/run-browser.sh), installed by browser/setup.sh.
+#
+# Its own user, so a page is never root, and a ceiling on its memory: on a small
+# server a browser that grows without one takes everything else down with it. Past
+# the ceiling the kernel ends a tab's process, and the page shows that it crashed.
+[Unit]
+Description=xesious browser: Chromium on a virtual display, for the bot's browser tools
+After=network.target
+
+[Service]
+User=xesious-browser
+Group=xesious-browser
+Environment=HOME=/var/lib/xesious-browser
+WorkingDirectory=/var/lib/xesious-browser
+ExecStart=/opt/xesious-browser/run-browser.sh
+Restart=always
+RestartSec=5
+Nice=5
+CPUQuota=150%
+MemoryHigh=1200M
+MemoryMax=1600M
+MemorySwapMax=400M
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

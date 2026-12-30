@@ -546,6 +546,53 @@ fork rather than upstream, because upstream
 [keeps every downloaded file in RAM forever](https://github.com/tdlib/telegram-bot-api/issues/514)
 — enough to OOM a small VPS after a couple of large transfers.
 
+## Browser
+
+A browser for the bot: one Chromium on the server that Claude drives from any topic
+(open a page, click, type, read it, take a picture of it), with a profile that is kept,
+so a site you logged in to stays logged in. Optional; set up once, as root:
+
+```bash
+browser/setup.sh           # ~450 MB: Chromium, the tools, a service that runs them
+browser/setup.sh --check   # say what is there, change nothing
+```
+
+- **What runs.** `xesious-browser.service`: Xvfb and Chrome for Testing, as a user of
+  their own (`xesious-browser`), so a page is never root and Chromium keeps its sandbox;
+  restarted if it stops, started at boot, with a ceiling on its memory (1.6 GB). The
+  profile is `/var/lib/xesious-browser/profile`.
+- **The tools.** Playwright's MCP server (`@playwright/mcp`), registered with Claude
+  Code for the bot's user as `browser`. It attaches to the running Chromium over its
+  DevTools port, so every topic, and the view below, share one browser and its tabs:
+  two topics browsing at once will get in each other's way. What the tools save
+  (screenshots, page snapshots) goes to `~/xesious-data/browser/output`. With the
+  browser stopped, a turn that doesn't browse is unaffected, and one that does is told
+  the browser is down.
+- **Logging in: the view.** `browser/view.sh on` prints a private link to the browser
+  itself, on a phone or a computer, to log in to a site, pass a captcha or type a code
+  by hand:
+
+  ```bash
+  browser/view.sh on [minutes] [phone|desktop] [url]   # default: 20 minutes, phone
+  browser/view.sh off
+  ```
+
+  `phone` makes the window phone-sized and shows only that, readable without zooming;
+  with a url that page is opened first. The link carries a token made for that one view,
+  and the websocket behind the page opens only with it; when the minutes are up systemd
+  stops the view and deletes the token, and nothing listens in between. The page is
+  noVNC, behind the same web server as the live page, which needs the `/_browser/`
+  location `setup.sh` prints. Whoever has the link while it is on has the browser and
+  every account it is logged in to.
+- **Asking first.** The browser tools are not in `TG_ALLOWED_TOOLS`, so Claude asks
+  before each action (Allow / Deny in the topic), and a run nobody watches is refused.
+  Adding `mcp__browser` to `TG_ALLOWED_TOOLS` lets them through. A page Claude reads can
+  try to give it instructions, and with a logged-in account behind the browser that
+  matters: allow the tools only if you would hand that account to the topics using it.
+- **What is open.** Nothing to the network. The DevTools port (9223) is on localhost
+  with no password, which is all a browser offers: any process on the machine can drive
+  the browser. Don't set this up on a server other people have accounts on.
+
 ## Security
 
 The bot is publicly addressable. Access is gated on the **sender's** user id
