@@ -113,12 +113,13 @@ if [ "$(cat "$OPT/novnc/VERSION" 2>/dev/null)" != "$NOVNC_VERSION" ]; then
     "noVNC-$NOVNC_VERSION/vendor" "noVNC-$NOVNC_VERSION/LICENSE.txt" \
     "noVNC-$NOVNC_VERSION/defaults.json" "noVNC-$NOVNC_VERSION/mandatory.json" "noVNC-$NOVNC_VERSION/package.json"
   echo "$NOVNC_VERSION" > "$WORK/novnc/VERSION"
-  # An index.html, so the address without a page name shows nothing.
-  printf '<!doctype html><meta charset="utf-8"><title>xesious</title>\n' > "$WORK/novnc/index.html"
   chmod -R a+rX "$WORK/novnc"
   rm -rf "$OPT/novnc.old"; [ -d "$OPT/novnc" ] && mv "$OPT/novnc" "$OPT/novnc.old"
   mv "$WORK/novnc" "$OPT/novnc"; rm -rf "$OPT/novnc.old"
 fi
+
+# The view's door: the page its link opens, which hands the token on to noVNC (view.html).
+cmp -s "$HERE/view.html" "$OPT/novnc/index.html" || install -m 644 "$HERE/view.html" "$OPT/novnc/index.html"
 
 # 6. The service.
 CHANGED=0

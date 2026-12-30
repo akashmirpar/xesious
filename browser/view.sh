@@ -86,7 +86,8 @@ on)
   done
   curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$WEB_PORT/vnc.html" 2>/dev/null || { stop_view; die "the view did not start: journalctl -u $UNIT -n 20"; }
   say "the view is on until $(cat "$RUN/until") ($MODE). Its link, for you alone:"
-  echo "$BASE/_browser/vnc.html?autoconnect=1&resize=scale&reconnect=1&path=_browser%2Fwebsockify%3Ftoken%3D$TOKEN"
+  # Letters and digits only: a link with %-codes in it arrived encoded twice (view.html).
+  echo "$BASE/_browser/?t=$TOKEN"
   ;;
 off)
   [ "$(id -u)" = 0 ] || die "run as root"

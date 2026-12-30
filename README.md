@@ -578,7 +578,7 @@ browser/setup.sh --check   # say what is there, change nothing
   ```
 
   `phone` makes the window phone-sized and shows only that, readable without zooming;
-  with a url that page is opened first. The link carries a token made for that one view,
+  with a url that page is opened first. The link (`…/_browser/?t=<token>`) carries a token made for that one view,
   and the websocket behind the page opens only with it; when the minutes are up systemd
   stops the view and deletes the token, and nothing listens in between. The page is
   noVNC, behind the same web server as the live page, which needs the `/_browser/`

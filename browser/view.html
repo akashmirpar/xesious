@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>xesious</title>
+<!--
+  The door of the view (browser/view.sh). Its link is this page with ?t=<token>: letters
+  and digits only. noVNC wants the websocket's path, with the token in its query, as one
+  percent-encoded parameter, and a link with %2F in it did not survive being sent: it
+  arrived as %252F (a chat app or a browser encoding the % again), and the page then
+  asked for a websocket that does not exist. So the encoding is done here, in the page.
+  Installed by browser/setup.sh as index.html of the noVNC folder.
+-->
+<script>
+  const t = new URLSearchParams(location.search).get('t') || ''
+  if (/^[0-9a-f]{32}$/.test(t)) {
+    const folder = location.pathname.replace(/^\//, '').replace(/[^/]*$/, '')   // "_browser/"
+    location.replace('vnc.html?autoconnect=1&resize=scale&reconnect=1&path=' + encodeURIComponent(folder + 'websockify?token=' + t))
+  }
+</script>
